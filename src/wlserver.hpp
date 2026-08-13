@@ -358,8 +358,12 @@ void wlserver_set_output_info( const wlserver_output_info *info );
 
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index );
 
-// Offers the given text to Wayland clients as the clipboard.
+// Command thread only. Offer a nested X11 or SDL copy to Wayland clients.
 void wlserver_set_clipboard( const std::string &sContents );
+// Command thread only. Offer text imported from the host. Empty
+// contents withdraw the host text offered earlier, and keep a selection that a
+// Wayland client or a nested X11 copy made.
+void wlserver_set_host_clipboard( const std::string &sContents, const std::string &sMimeType );
 
 const char *wlserver_get_wl_display_name( void );
 

@@ -394,7 +394,7 @@ namespace gamescope
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
-        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
+        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation ) override;
         virtual bool ShouldPaintCursor() override { return true; }
 
         bool UpdateEdid();
@@ -2057,7 +2057,7 @@ namespace gamescope
         }
     }
 
-    void COpenVRConnector::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection )
+    void COpenVRConnector::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation )
     {
         // Do nothing
     }
