@@ -101,6 +101,8 @@
 #include "reshade_effect_manager.hpp"
 #include "BufferMemo.h"
 #include "vrclient_detect.h"
+#include "wayland_selection_helpers.hpp"
+#include "x11_selection_requests.hpp"
 #include "Utils/Process.h"
 #include "Utils/PresentTiming.h"
 #include "Utils/CommitQueue.h"
@@ -178,8 +180,32 @@ uint64_t g_lastWinSeq = 0;
 
 static std::shared_ptr<gamescope::BackendBlob> s_scRGB709To2020Matrix;
 
-std::string clipboard;
-std::string primarySelection;
+// Only steamcompmgr touches X selection contents, mirror windows and owners.
+struct SelectionEntry
+{
+	std::string sContents;
+	std::string sMimeType;
+	bool bFromHost = false;
+};
+
+using gamescope::wayland_selection::SelectionTransfer;
+static SelectionEntry g_Selections[ GAMESCOPE_SELECTION_COUNT ];
+static SelectionTransfer g_SelectionTransfers[ GAMESCOPE_SELECTION_COUNT ];
+
+uint64_t gamescope_begin_selection_transfer( GamescopeSelection selection )
+{
+	return g_SelectionTransfers[selection].Begin();
+}
+
+bool gamescope_selection_transfer_current( GamescopeSelection selection, uint64_t generation )
+{
+	return g_SelectionTransfers[selection].Current( generation );
+}
+
+uint64_t gamescope_selection_generation( GamescopeSelection selection )
+{
+	return g_SelectionTransfers[selection].Generation();
+}
 
 std::string g_reshade_effect{};
 extern ReshadeEffectPipeline *g_pLastReshadeEffect;
@@ -7418,89 +7444,175 @@ handle_client_message(xwayland_ctx_t *ctx, XClientMessageEvent *ev)
 	}
 }
 
-static void x11_set_selection_owner(xwayland_ctx_t *ctx, std::string contents, GamescopeSelection eSelectionTarget)
+static Atom x11_selection_atom(xwayland_ctx_t *ctx, GamescopeSelection eSelectionTarget)
 {
-	Atom target;
 	if (eSelectionTarget == GAMESCOPE_SELECTION_CLIPBOARD)
-	{
-		target = ctx->atoms.clipboard;
-	}
-	else if (eSelectionTarget == GAMESCOPE_SELECTION_PRIMARY)
-	{
-		target = ctx->atoms.primarySelection;
-	}
-	else
-	{
-		return;
-	}
+		return ctx->atoms.clipboard;
 
-	XSetSelectionOwner(ctx->dpy, target, ctx->ourWindow, CurrentTime);
+	if (eSelectionTarget == GAMESCOPE_SELECTION_PRIMARY)
+		return ctx->atoms.primarySelection;
+
+	return None;
 }
 
-static void gamescope_set_x11_selection(std::string contents, GamescopeSelection eSelection)
+static std::optional<GamescopeSelection> x11_selection_for_atom(xwayland_ctx_t *ctx, Atom selection)
 {
-	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
-	{
-		clipboard = contents;
-	}
-	else if (eSelection == GAMESCOPE_SELECTION_PRIMARY)
-	{
-		primarySelection = contents;
-	}
+	if (selection == ctx->atoms.clipboard)
+		return GAMESCOPE_SELECTION_CLIPBOARD;
 
-	gamescope_xwayland_server_t *server = NULL;
-	for (int i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+	if (selection == ctx->atoms.primarySelection)
+		return GAMESCOPE_SELECTION_PRIMARY;
+
+	return std::nullopt;
+}
+
+static Window x11_selection_window(xwayland_ctx_t *ctx)
+{
+	return XCreateSimpleWindow(ctx->dpy, ctx->ourWindow, 0, 0, 1, 1, 0, 0, 0);
+}
+
+static void x11_own_selection(xwayland_ctx_t *ctx, GamescopeSelection selection)
+{
+	const Atom target = x11_selection_atom(ctx, selection);
+	if (target == None)
+		return;
+
+	// A new owner window both invalidates clients' cached copies and gives
+	// the XFixes timestamp an unambiguous acquisition to name.
+	auto &mirror = ctx->selectionMirrors[selection];
+	const Window previous = mirror.window;
+	mirror.window = x11_selection_window(ctx);
+	mirror.time = CurrentTime;
+	XSetSelectionOwner(ctx->dpy, target, mirror.window, CurrentTime);
+	if (previous != None)
+		XDestroyWindow(ctx->dpy, previous);
+	XFlush(ctx->dpy);
+}
+
+static void x11_release_selection(xwayland_ctx_t *ctx, GamescopeSelection selection)
+{
+	auto &mirror = ctx->selectionMirrors[selection];
+	if (mirror.window == None)
+		return;
+
+	// This also works when another client acquired the selection in the
+	// same millisecond. Setting the owner to None with our old timestamp
+	// would be accepted in that case and strip the other client.
+	XDestroyWindow(ctx->dpy, mirror.window);
+	mirror = {};
+	XFlush(ctx->dpy);
+}
+
+// A nested X copy stays with its owner. Host and native copies replace it.
+enum class X11Ownership { Replace, Mirror };
+
+static void x11_publish_selection(GamescopeSelection selection, X11Ownership ownership)
+{
+	assert(!wlserver_is_command_thread());
+	for (size_t i = 0; auto *server = wlserver_get_xwayland_server(i); ++i)
 	{
 		xwayland_ctx_t *ctx = server->ctx.get();
+		if (!ctx)
+			continue;
 
-		if (ctx)
-			x11_set_selection_owner(ctx, contents, eSelection);
+		if (g_Selections[selection].sContents.empty())
+			x11_release_selection(ctx, selection);
+		else if (ownership == X11Ownership::Replace)
+			x11_own_selection(ctx, selection);
+		else
+		{
+			// Compare and claim with no intervening request from another client.
+			XGrabServer(ctx->dpy);
+			const Window owner = XGetSelectionOwner(ctx->dpy, x11_selection_atom(ctx, selection));
+			if (owner == None || owner == ctx->selectionMirrors[selection].window)
+				x11_own_selection(ctx, selection);
+			XUngrabServer(ctx->dpy);
+			XFlush(ctx->dpy);
+		}
 	}
 }
 
-// Text a Wayland client copied that the steamcompmgr thread has yet to apply.
-static std::atomic<std::shared_ptr<std::string>> s_pWaylandSelection;
-
-void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+static void x11_set_selection(GamescopeSelection selection, SelectionEntry entry, X11Ownership ownership = X11Ownership::Replace)
 {
-	gamescope_set_x11_selection(contents, eSelection);
-
-	// Offer it to Wayland clients too.
-	if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
-		wlserver_set_clipboard(contents);
+	gamescope::wayland_selection::ScrubSelectionBytes(g_Selections[selection].sContents);
+	g_Selections[selection] = std::move(entry);
+	x11_publish_selection(selection, ownership);
 }
 
-void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents)
+void gamescope_withdraw_host_selection(GamescopeSelection selection, bool hadPendingImport)
 {
-	// Called on the Wayland thread, X11 and the backend are left to the steamcompmgr thread.
-	s_pWaylandSelection = contents;
-	if (contents)
+	if (hadPendingImport || g_Selections[selection].bFromHost)
+		x11_set_selection(selection, {});
+}
+
+bool gamescope_discard_host_import(GamescopeSelection selection)
+{
+	assert(wlserver_is_command_thread());
+	if (selection == GAMESCOPE_SELECTION_CLIPBOARD)
+		wlserver_set_host_clipboard({}, {});
+	return g_SelectionTransfers[selection].DiscardHost();
+}
+
+void gamescope_set_host_selection(std::string contents, std::string mimeType, GamescopeSelection selection, uint64_t generation)
+{
+	assert(wlserver_is_command_thread());
+	if (!gamescope_selection_transfer_current(selection, generation))
+		return;
+	if (selection == GAMESCOPE_SELECTION_CLIPBOARD)
+		wlserver_set_host_clipboard(contents, mimeType);
+
+	g_SelectionTransfers[selection].Post(generation, SelectionTransfer::Source::Host, std::move(contents), std::move(mimeType));
+	nudge_steamcompmgr();
+}
+
+void gamescope_set_selection(std::string contents, GamescopeSelection selection, uint64_t previous)
+{
+	// Supersede older writes before SDL handles the next queued event.
+	if (!g_SelectionTransfers[selection].BeginIfCurrent(previous))
+		return;
+	wlserver_emit([contents = std::move(contents), selection, generation = previous + 1]() mutable
+	{
+		if (!gamescope_selection_transfer_current(selection, generation))
+			return;
+		if (selection == GAMESCOPE_SELECTION_CLIPBOARD)
+			wlserver_set_clipboard(contents);
+		g_SelectionTransfers[selection].Post(generation, SelectionTransfer::Source::SDL, std::move(contents));
 		nudge_steamcompmgr();
+	});
+}
+
+void gamescope_set_selection_from_wayland(std::string contents, uint64_t generation)
+{
+	assert(wlserver_is_command_thread());
+	g_SelectionTransfers[GAMESCOPE_SELECTION_CLIPBOARD].Post(generation, SelectionTransfer::Source::Wayland, std::move(contents));
+	nudge_steamcompmgr();
+}
+
+static gamescope::INestedHints *selection_hints()
+{
+	if (auto connector = GetBackend()->GetCurrentConnector())
+		return connector->GetNestedHints();
+	return nullptr;
 }
 
 static void apply_wayland_selection()
 {
-	std::shared_ptr<std::string> contents = s_pWaylandSelection.exchange(nullptr);
-	if (!contents)
-		return;
-
-	// The Wayland client already owns the seat selection, only X11 and the host need it.
-	gamescope_set_x11_selection(*contents, GAMESCOPE_SELECTION_CLIPBOARD);
-
-	gamescope_xwayland_server_t *server = NULL;
-	for (int i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+	for (uint32_t i = 0; i < GAMESCOPE_SELECTION_COUNT; ++i)
 	{
-		xwayland_ctx_t *ctx = server->ctx.get();
-		if (ctx)
-			XFlush(ctx->dpy);
+		auto update = g_SelectionTransfers[i].Take();
+		if (!update)
+			continue;
+
+		const auto selection = GamescopeSelection(i);
+		const bool fromHost = update->source == SelectionTransfer::Source::Host && !update->contents.empty();
+		x11_set_selection(selection, {std::move(update->contents), std::move(update->mimeType), fromHost});
+
+		// The native client already owns the seat. Only its copy goes out
+		// to the host, and only if it is still current after the X writes.
+		if (update->source == SelectionTransfer::Source::Wayland && gamescope_selection_transfer_current(selection, update->generation))
+			if (auto *hints = selection_hints())
+				hints->SetSelection(std::make_shared<std::string>(g_Selections[selection].sContents), selection, update->generation);
 	}
-
-	gamescope::INestedHints *hints = nullptr;
-	if (auto connector = GetBackend()->GetCurrentConnector())
-		hints = connector->GetNestedHints();
-
-	if (hints)
-		hints->SetSelection(contents, GAMESCOPE_SELECTION_CLIPBOARD);
 }
 
 void gamescope_set_reshade_effect(std::string effect_path)
@@ -7514,53 +7626,49 @@ void gamescope_clear_reshade_effect() {
 	clear_prop(server->ctx.get(), server->ctx->atoms.gamescopeReshadeEffect);
 }
 
-static void
-handle_selection_request(xwayland_ctx_t *ctx, XSelectionRequestEvent *ev)
+static void execute_selection_action(xwayland_ctx_t *ctx, const XSelectionRequestEvent *ev, Atom property, const gamescope::x11_selection::Action &action)
 {
-	std::string *selection = ev->selection == ctx->atoms.primarySelection ? &primarySelection : &clipboard;
+	using gamescope::x11_selection::ActionKind;
 
-	const char *targetString = XGetAtomName(ctx->dpy, ev->target);
-
-	XEvent response;
+	XEvent response = {};
 	response.xselection.type = SelectionNotify;
 	response.xselection.selection = ev->selection;
 	response.xselection.requestor = ev->requestor;
 	response.xselection.time = ev->time;
 	response.xselection.property = None;
-	response.xselection.target = None;
+	// ICCCM: a refusal echoes the request and signals itself with property None
+	// alone, so a requestor matching on target does not wait out its timeout.
+	response.xselection.target = ev->target;
 
-	if (ev->requestor == ctx->ourWindow)
+	switch (action.eKind)
 	{
-		return;
+	case ActionKind::AnswerTargets:
+	{
+		std::vector<Atom> targetList = { ctx->atoms.targets };
+		if (action.bIncludeTimestamp)
+			targetList.push_back(ctx->atoms.timestamp);
+		for (size_t uIndex : action.targetIndices)
+			targetList.push_back(ctx->atoms.selectionMimeTypes[uIndex]);
+		XChangeProperty(ctx->dpy, ev->requestor, property, XA_ATOM, 32, PropModeReplace,
+				(unsigned char *)targetList.data(), targetList.size());
+		response.xselection.property = property;
+		break;
 	}
-
-	if (ev->target == ctx->atoms.targets)
+	case ActionKind::AnswerTimestamp:
 	{
-		Atom targetList[] = {
-			ctx->atoms.targets,
-			ctx->atoms.utf8StringAtom,
-		};
-
-		XChangeProperty(ctx->dpy, ev->requestor, ev->property, XA_ATOM, 32, PropModeReplace,
-				(unsigned char *)&targetList, sizeof(targetList) / sizeof(targetList[0]));
-		response.xselection.property = ev->property;
-		response.xselection.target = ev->target;
+		const long lOwnerTime = long(action.uTime);
+		XChangeProperty(ctx->dpy, ev->requestor, property, XA_INTEGER, 32, PropModeReplace,
+				(const unsigned char *)&lOwnerTime, 1);
+		response.xselection.property = property;
+		break;
 	}
-	else if (!strcmp(targetString, "text/plain;charset=utf-8") ||
-		!strcmp(targetString, "text/plain") ||
-		!strcmp(targetString, "TEXT") ||
-		!strcmp(targetString, "UTF8_STRING") ||
-		!strcmp(targetString, "STRING"))
-	{
-
-		XChangeProperty(ctx->dpy, ev->requestor, ev->property, ev->target, 8, PropModeReplace,
-				(unsigned char *)selection->c_str(), selection->length());
-		response.xselection.property = ev->property;
-		response.xselection.target = ev->target;
-	}
-	else
-	{
-		xwm_log.debugf("Unsupported clipboard type: %s.  Ignoring", targetString);
+	case ActionKind::AnswerBytes:
+		XChangeProperty(ctx->dpy, ev->requestor, property, action.bUtf8Type ? ctx->atoms.utf8StringAtom : XA_STRING, 8, PropModeReplace,
+				(const unsigned char *)action.sBytes.data(), action.sBytes.length());
+		response.xselection.property = property;
+		break;
+	case ActionKind::Refuse:
+		break;
 	}
 
 	XSendEvent(ctx->dpy, ev->requestor, False, NoEventMask, &response);
@@ -7568,62 +7676,146 @@ handle_selection_request(xwayland_ctx_t *ctx, XSelectionRequestEvent *ev)
 }
 
 static void
+handle_selection_request(xwayland_ctx_t *ctx, XSelectionRequestEvent *ev)
+{
+	if (ev->requestor == ctx->ourWindow)
+	{
+		return;
+	}
+
+	// ICCCM: a requestor that names no property is an obsolete client, and the
+	// target is the property name to reply under.
+	const Atom property = ev->property != None ? ev->property : ev->target;
+
+	using namespace gamescope::x11_selection;
+
+	// ourWindow also owns the manager selections, which carry nothing we serve.
+	Action action = Refuse();
+	if (const std::optional<GamescopeSelection> oSelection = x11_selection_for_atom(ctx, ev->selection))
+	{
+		const char *targetString = XGetAtomName(ctx->dpy, ev->target);
+		defer( XFree( (void *)targetString ); );
+
+		const TargetKind eKind = ev->target == ctx->atoms.targets ? TargetKind::Targets
+			: ev->target == ctx->atoms.timestamp ? TargetKind::Timestamp
+			: targetString ? TargetKind::Text : TargetKind::Other;
+
+		const SelectionEntry &entry = g_Selections[*oSelection];
+		const auto &mirror = ctx->selectionMirrors[*oSelection];
+		if (ev->owner == mirror.window)
+			action = OnRequest( eKind, targetString, SlotView{ entry.sContents, entry.sMimeType, uint32_t(mirror.time) } );
+	}
+
+	execute_selection_action(ctx, ev, property, action);
+}
+
+static void revoke_selection_mirrors(GamescopeSelection selection)
+{
+	x11_set_selection(selection, {});
+	if (auto *hints = selection_hints())
+		hints->RevokeSelection(selection);
+}
+
+// The owner of eSelection has gone without handing it on, so nothing in this
+// server serves it. Take it back with the bytes we published on the client's
+// behalf, if it let us read them.
+static void x11_reclaim_selection(GamescopeSelection selection)
+{
+	if (!g_Selections[selection].sContents.empty())
+		x11_publish_selection(selection, X11Ownership::Mirror);
+}
+
+// Let an old owner finish writing its reply. Destroying its requestor at
+// takeover makes XChangeProperty fail with BadWindow in the sending client.
+// Bound the resource cost of owners that never answer a conversion.
+static void retire_selection_requestor(xwayland_ctx_t *ctx, Window &requestor)
+{
+	if (requestor == None)
+		return;
+	auto &retired = ctx->retiredSelectionRequestors;
+	constexpr size_t maxRetired = 16;
+	if (retired.size() == maxRetired)
+	{
+		XDestroyWindow(ctx->dpy, retired.front());
+		retired.erase(retired.begin());
+	}
+	retired.push_back(std::exchange(requestor, None));
+}
+
+static void
 handle_selection_notify(xwayland_ctx_t *ctx, XSelectionEvent *ev)
 {
-	Atom actual_type;
-	int actual_format;
-	unsigned long nitems;
-	unsigned long bytes_after;
-	unsigned char *data = NULL;
-
-	XGetWindowProperty(ctx->dpy, ev->requestor, ev->property, 0, 0, False, AnyPropertyType,
-			&actual_type, &actual_format, &nitems, &bytes_after, &data);
-	if (data) {
-		XFree(data);
+	if (std::erase(ctx->retiredSelectionRequestors, ev->requestor))
+	{
+		XDestroyWindow(ctx->dpy, ev->requestor);
+		return;
 	}
 
-	if (actual_type == ctx->atoms.utf8StringAtom && actual_format == 8) {
-		XGetWindowProperty(ctx->dpy, ev->requestor, ev->property, 0, bytes_after, False, AnyPropertyType,
-				&actual_type, &actual_format, &nitems, &bytes_after, &data);
-		if (data) {
-			const char *contents = (const char *) data;
-			auto szContents = std::make_shared<std::string>(contents);
-			defer( XFree( data ); );
+	const auto selection = x11_selection_for_atom(ctx, ev->selection);
+	if (!selection)
+		return;
+	auto &transfer = ctx->selectionImports[*selection];
+	if (ev->requestor != transfer.requestor || ev->target != ctx->atoms.utf8StringAtom)
+		return;
 
-			gamescope::INestedHints *hints = nullptr;
-			if (auto connector = GetBackend()->GetCurrentConnector())
-				hints = connector->GetNestedHints();
+	// Destroying the dedicated requestor also removes the reply property.
+	const Window requestor = std::exchange(transfer.requestor, None);
+	defer( XDestroyWindow(ctx->dpy, requestor); );
+	if (!gamescope_selection_transfer_current(*selection, transfer.generation) ||
+	    XGetSelectionOwner(ctx->dpy, ev->selection) != transfer.owner)
+		return;
 
-			if (ev->selection == ctx->atoms.clipboard)
-			{
-				if ( hints )
-				{
-					hints->SetSelection( szContents, GAMESCOPE_SELECTION_CLIPBOARD );
-					// The host may not echo this back, offer it to Wayland clients ourselves.
-					wlserver_set_clipboard( *szContents );
-				}
-				else
-				{
-					gamescope_set_selection( contents, GAMESCOPE_SELECTION_CLIPBOARD );
-				}
-			}
-			else if (ev->selection == ctx->atoms.primarySelection)
-			{
-				if ( hints )
-				{
-					hints->SetSelection( szContents, GAMESCOPE_SELECTION_PRIMARY );
-				}
-				else
-				{
-					gamescope_set_selection( contents, GAMESCOPE_SELECTION_PRIMARY );
-				}
-			}
-			else
-			{
-				xwm_log.errorf( "Selection '%s' not supported.  Ignoring", XGetAtomName(ctx->dpy, ev->selection) );
-			}
+	Atom type = None;
+	int format = 0;
+	unsigned long count = 0, remaining = 0;
+	unsigned char *data = nullptr;
+	// A refusal, unsupported conversion (including INCR), or empty text
+	// supersedes the last mirror just as a successful conversion does.
+	if (ev->property == ev->selection)
+	{
+		XGetWindowProperty(ctx->dpy, requestor, ev->property, 0, 0, False,
+		                   AnyPropertyType, &type, &format, &count, &remaining, &data);
+		if (data)
+			XFree(data);
+		data = nullptr;
+		if (type == ctx->atoms.utf8StringAtom && format == 8 && remaining)
+		{
+			// The reply advertises bytes. XGetWindowProperty takes 32-bit units.
+			const long words = long((remaining + 3) / 4);
+			XGetWindowProperty(ctx->dpy, requestor, ev->property, 0, words, True,
+			                   ctx->atoms.utf8StringAtom, &type, &format, &count, &remaining, &data);
 		}
 	}
+	defer( if (data) XFree(data); );
+	// The X property round trips above can overlap another acquisition.
+	if (!gamescope_selection_transfer_current(*selection, transfer.generation))
+		return;
+	if (type != ctx->atoms.utf8StringAtom || format != 8 || remaining || !count || !data)
+	{
+		revoke_selection_mirrors(*selection);
+		return;
+	}
+
+	transfer.accepted = true;
+	auto contents = std::make_shared<std::string>(reinterpret_cast<const char *>(data), count);
+	auto *hints = selection_hints();
+	if (hints)
+		hints->SetSelection(contents, *selection, transfer.generation);
+
+	// Data control retains a nested copy for other X servers and for
+	// reclaim when its owner exits. Keep the seat-only backend path intact.
+	if (!hints || hints->SyncsHostSelections())
+		x11_set_selection(*selection, {*contents, gamescope::wayland_selection::k_szUtf8MimeType},
+		                  hints ? X11Ownership::Mirror : X11Ownership::Replace);
+
+	// The host may not echo this back. Recheck on the command thread in
+	// case a native client copied while the X reply was in flight.
+	if (*selection == GAMESCOPE_SELECTION_CLIPBOARD)
+		wlserver_emit([contents, generation = transfer.generation]
+		{
+			if (gamescope_selection_transfer_current(GAMESCOPE_SELECTION_CLIPBOARD, generation))
+				wlserver_set_clipboard(*contents);
+		});
 }
 
 template<typename T, typename J>
@@ -9838,12 +10030,46 @@ void check_new_xdg_res()
 static void
 handle_xfixes_selection_notify( xwayland_ctx_t *ctx, XFixesSelectionNotifyEvent *event )
 {
-	if (event->owner == ctx->ourWindow)
+	const auto selection = x11_selection_for_atom(ctx, event->selection);
+	if (!selection)
+		return;
+
+	// Ownership may already have changed again while events were queued.
+	if (XGetSelectionOwner(ctx->dpy, event->selection) != event->owner)
+		return;
+
+	auto &transfer = ctx->selectionImports[*selection];
+	auto &mirror = ctx->selectionMirrors[*selection];
+	if (event->owner != None && event->owner == mirror.window)
 	{
+		mirror.time = event->selection_timestamp;
 		return;
 	}
 
-	XConvertSelection(ctx->dpy, event->selection, ctx->atoms.utf8StringAtom, event->selection, ctx->ourWindow, CurrentTime);
+	if (event->owner == None)
+	{
+		// Only the departure of the current nested owner can restore its
+		// cached bytes or withdraw a conversion it never completed.
+		if (!transfer.owner || !gamescope_selection_transfer_current(*selection, transfer.generation))
+			return;
+		if (!transfer.accepted || event->subtype == XFixesSetSelectionOwnerNotify)
+			revoke_selection_mirrors(*selection);
+		else
+			x11_reclaim_selection(*selection);
+		retire_selection_requestor(ctx, transfer.requestor);
+		transfer = {};
+		return;
+	}
+
+	retire_selection_requestor(ctx, transfer.requestor);
+	transfer.accepted = false;
+	// Invalidate both a read in flight and a completion waiting for this loop.
+	transfer.generation = gamescope_begin_selection_transfer(*selection);
+	x11_set_selection(*selection, {});
+	transfer.owner = event->owner;
+	transfer.requestor = x11_selection_window(ctx);
+	XConvertSelection(ctx->dpy, event->selection, ctx->atoms.utf8StringAtom,
+	                  event->selection, transfer.requestor, event->selection_timestamp);
 	XFlush(ctx->dpy);
 }
 
@@ -10324,6 +10550,9 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.clipboard = XInternAtom(ctx->dpy, "CLIPBOARD", false);
 	ctx->atoms.primarySelection = XInternAtom(ctx->dpy, "PRIMARY", false);
 	ctx->atoms.targets = XInternAtom(ctx->dpy, "TARGETS", false);
+	ctx->atoms.timestamp = XInternAtom(ctx->dpy, "TIMESTAMP", false);
+	for (size_t i = 0; i < gamescope::wayland_selection::k_SupportedMimeTypes.size(); i++)
+		ctx->atoms.selectionMimeTypes[i] = XInternAtom(ctx->dpy, gamescope::wayland_selection::k_SupportedMimeTypes[i], false);
 
 	ctx->atoms.wm_protocols = XInternAtom(ctx->dpy, "WM_PROTOCOLS", false);
 	ctx->atoms.wm_delete_window = XInternAtom(ctx->dpy, "WM_DELETE_WINDOW", false);
@@ -10367,8 +10596,12 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 				  PropertyChangeMask);
 	XShapeSelectInput(ctx->dpy, ctx->root, ShapeNotifyMask);
 	XFixesSelectCursorInput(ctx->dpy, ctx->root, XFixesDisplayCursorNotifyMask);
-	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.clipboard, XFixesSetSelectionOwnerNotifyMask);
-	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.primarySelection, XFixesSetSelectionOwnerNotifyMask);
+	// The close and destroy subtypes are what say an owner left without handing
+	// the selection on, which a SetSelectionOwner to None does not distinguish.
+	constexpr int k_nSelectionNotifyMask =
+		XFixesSetSelectionOwnerNotifyMask | XFixesSelectionWindowDestroyNotifyMask | XFixesSelectionClientCloseNotifyMask;
+	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.clipboard, k_nSelectionNotifyMask);
+	XFixesSelectSelectionInput(ctx->dpy, ctx->root, ctx->atoms.primarySelection, k_nSelectionNotifyMask);
 	XQueryTree(ctx->dpy, ctx->root, &root_return, &parent_return, &children, &nchildren);
 	for (uint32_t i = 0; i < nchildren; i++)
 		add_win(ctx, children[i], i ? children[i-1] : None, 0);
