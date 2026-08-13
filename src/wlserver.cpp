@@ -2541,12 +2541,12 @@ static void wlserver_clipboard_read_finish( wlserver_clipboard_read *pRead, bool
 	delete pRead;
 }
 
-void wlserver_set_clipboard( const std::string &sContents )
+void wlserver_set_clipboard_locked( const std::string &sContents )
 {
+	assert( wlserver_is_lock_held() );
+
 	if ( sContents.empty() )
 		return;
-
-	wlserver_lock();
 
 	if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
 	{
@@ -2569,7 +2569,12 @@ void wlserver_set_clipboard( const std::string &sContents )
 		s_sWaylandClipboard = sContents;
 		wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
 	}
+}
 
+void wlserver_set_clipboard( const std::string &sContents )
+{
+	wlserver_lock();
+	wlserver_set_clipboard_locked( sContents );
 	wlserver_unlock();
 }
 
