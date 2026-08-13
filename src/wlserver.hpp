@@ -334,6 +334,10 @@ gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index );
 // Offers the given text to Wayland clients as the clipboard.
 // Must be called without the wlserver lock held.
 void wlserver_set_clipboard( const std::string &sContents );
+// Offers text imported from the host, with the wlserver lock held. Empty
+// contents withdraw the host text offered earlier, and keep a selection that a
+// Wayland client or a nested X11 copy made.
+void wlserver_set_host_clipboard_locked( const std::string &sContents, const std::string &sMimeType );
 
 const char *wlserver_get_wl_display_name( void );
 
