@@ -277,7 +277,13 @@ namespace gamescope
         virtual void SetVisible( bool bVisible ) = 0;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) = 0;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) = 0;
-        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) = 0;
+        // Backends that queue writes on another thread must recheck the generation there.
+        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation ) = 0;
+
+        // A host with two-way sync also needs mirrors in the other X servers.
+        virtual bool SyncsHostSelections() const { return false; }
+        // Withdraw only a selection this backend published for a nested owner.
+        virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
         virtual bool ShouldPaintCursor() { return false; }
     };
