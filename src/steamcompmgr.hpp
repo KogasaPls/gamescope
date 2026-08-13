@@ -187,9 +187,17 @@ extern pid_t focusWindow_pid;
 extern std::atomic<std::shared_ptr<std::string>> focusWindow_engine;
 
 void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_server);
-void gamescope_set_selection(std::string contents, GamescopeSelection eSelection);
-// Text a Wayland client copied, for the steamcompmgr thread to apply. Null drops one not applied yet.
-void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents);
+uint64_t gamescope_begin_selection_transfer( GamescopeSelection selection );
+bool gamescope_selection_transfer_current( GamescopeSelection selection, uint64_t generation );
+uint64_t gamescope_selection_generation( GamescopeSelection selection );
+void gamescope_set_selection(std::string contents, GamescopeSelection selection, uint64_t previous);
+// Command thread only. Pass completed copies to steamcompmgr with the
+// generation of the original read. Cancelling a host read preserves nested copies.
+void gamescope_set_selection_from_wayland(std::string contents, uint64_t generation);
+void gamescope_set_host_selection(std::string contents, std::string mimeType, GamescopeSelection selection, uint64_t generation);
+bool gamescope_discard_host_import(GamescopeSelection selection);
+// Steamcompmgr only. Withdraw the X mirrors of a superseded host import.
+void gamescope_withdraw_host_selection(GamescopeSelection selection, bool hadPendingImport);
 void gamescope_set_reshade_effect(std::string effect_path);
 void gamescope_clear_reshade_effect();
 
