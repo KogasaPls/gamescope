@@ -22,6 +22,7 @@ protocols = [
 	wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
 	wl_protocol_dir / 'unstable/primary-selection/primary-selection-unstable-v1.xml',
 	wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+	wl_protocol_dir / 'staging/ext-data-control/ext-data-control-v1.xml',
 	wl_protocol_dir / 'staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml',
 	wl_protocol_dir / 'staging/tearing-control/tearing-control-v1.xml',
 	wl_protocol_dir / 'staging/content-type/content-type-v1.xml',
@@ -48,6 +49,7 @@ protocols = [
 
 	# wlroots protocols
 	'wlr-layer-shell-unstable-v1.xml',
+	'wlr-data-control-unstable-v1.xml',
 ]
 
 protocols_client_src = []
