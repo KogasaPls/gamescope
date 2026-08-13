@@ -18,6 +18,7 @@
 #include <SDL_vulkan.h>
 #include "rendervulkan.hpp"
 #include "steamcompmgr.hpp"
+#include "wayland_selection_helpers.hpp"
 #include "Utils/Defer.h"
 #include "refresh_rate.h"
 
@@ -49,6 +50,7 @@ namespace gamescope
 	{
 		GAMESCOPE_SDL_EVENT_TITLE,
 		GAMESCOPE_SDL_EVENT_ICON,
+		GAMESCOPE_SDL_EVENT_SELECTION,
 		GAMESCOPE_SDL_EVENT_VISIBLE,
 		GAMESCOPE_SDL_EVENT_GRAB,
 		GAMESCOPE_SDL_EVENT_CURSOR,
@@ -117,7 +119,8 @@ namespace gamescope
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
-        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
+        virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation ) override;
+        virtual bool SyncsHostSelections() const override { return true; }
 
 		//--
 
@@ -184,7 +187,7 @@ namespace gamescope
         void SetVisible( bool bVisible );
         void SetTitle( std::shared_ptr<std::string> szTitle );
         void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels );
-        void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection );
+        void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation );
 
 		uint32_t GetShowSerial() const { return m_uShowSerial; }
 		std::mutex &GetPresentMutex() { return m_PresentMutex; }
@@ -203,6 +206,12 @@ namespace gamescope
 		uint32_t m_uUserEventIdBase = 0u;
 		std::vector<const char *> m_pszInstanceExtensions;
 
+		struct SelectionWrite
+		{
+			std::shared_ptr<std::string> text;
+			uint64_t generation;
+		};
+		std::atomic<std::shared_ptr<SelectionWrite>> m_pApplicationSelection[ GAMESCOPE_SELECTION_COUNT ];
 		std::thread m_SDLThread;
 		std::atomic<SDLInitState> m_eSDLInit = { SDLInitState::SDLInit_Waiting };
 
@@ -406,13 +415,10 @@ namespace gamescope
 		m_pBackend->SetIcon( std::move( uIconPixels ) );
 	}
 
-    void CSDLConnector::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection )
-    {
-        if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
-			SDL_SetClipboardText(szContents->c_str());
-		else if (eSelection == GAMESCOPE_SELECTION_PRIMARY)
-			SDL_SetPrimarySelectionText(szContents->c_str());
-    }
+	void CSDLConnector::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation )
+	{
+		m_pBackend->SetSelection( std::move( szContents ), eSelection, generation );
+	}
 
 	////////////////
 	// CSDLBackend
@@ -580,12 +586,10 @@ namespace gamescope
 		PushUserEvent( GAMESCOPE_SDL_EVENT_ICON );
 	}
 
-	void CSDLBackend::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection )
+	void CSDLBackend::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection, uint64_t generation )
 	{
-		if (eSelection == GAMESCOPE_SELECTION_CLIPBOARD)
-			SDL_SetClipboardText(szContents->c_str());
-		else if (eSelection == GAMESCOPE_SELECTION_PRIMARY)
-			SDL_SetPrimarySelectionText(szContents->c_str());
+		m_pApplicationSelection[eSelection] = std::make_shared<SelectionWrite>( std::move( szContents ), generation );
+		PushUserEvent( GAMESCOPE_SDL_EVENT_SELECTION );
 	}
 
 	void CSDLBackend::OnBackendBlobDestroyed( BackendBlob *pBlob )
@@ -675,6 +679,7 @@ namespace gamescope
 
 		wlserver.bWaylandServerRunning.wait( false );
 
+		wayland_selection::SDLSelection lastSelection[ GAMESCOPE_SELECTION_COUNT ];
 		SDL_Event event;
 		while( SDL_WaitEvent( &event ) )
 		{
@@ -685,14 +690,18 @@ namespace gamescope
 				case SDL_QUIT: return;
 				case SDL_CLIPBOARDUPDATE:
 				{
-					char *pClipBoard = SDL_GetClipboardText();
-					char *pPrimarySelection = SDL_GetPrimarySelectionText();
-
-					gamescope_set_selection(pClipBoard, GAMESCOPE_SELECTION_CLIPBOARD);
-					gamescope_set_selection(pPrimarySelection, GAMESCOPE_SELECTION_PRIMARY);
-
-					SDL_free(pClipBoard);
-					SDL_free(pPrimarySelection);
+					// Either getter can block. Snapshot both generations
+					// before the first read, then deliver each result at once.
+					const auto clipboard = gamescope_selection_generation( GAMESCOPE_SELECTION_CLIPBOARD );
+					const auto primary = gamescope_selection_generation( GAMESCOPE_SELECTION_PRIMARY );
+					auto sample = [&]( GamescopeSelection selection, uint64_t previous, char *text )
+					{
+						if ( lastSelection[selection].Update( text, previous ) )
+							gamescope_set_selection( text, selection, previous );
+						SDL_free( text );
+					};
+					sample( GAMESCOPE_SELECTION_CLIPBOARD, clipboard, SDL_GetClipboardText() );
+					sample( GAMESCOPE_SELECTION_PRIMARY, primary, SDL_GetPrimarySelectionText() );
 				}
 				break;
 
@@ -922,6 +931,20 @@ namespace gamescope
 								SDL_HideWindow( m_Connector.GetSDLWindow() );
 							}
 						}
+					}
+					else if ( event.type == GetUserEventIndex( GAMESCOPE_SDL_EVENT_SELECTION ) )
+					{
+						// Record our writes on the same thread that receives
+						// SDL_CLIPBOARDUPDATE, before SDL can echo them back.
+						auto publish = [&]( GamescopeSelection selection, auto setText )
+						{
+							auto write = m_pApplicationSelection[selection].exchange( nullptr );
+							if ( write && gamescope_selection_transfer_current( selection, write->generation ) &&
+							     setText( write->text->c_str() ) == 0 )
+								lastSelection[selection].Update( write->text->c_str(), write->generation );
+						};
+						publish( GAMESCOPE_SELECTION_CLIPBOARD, SDL_SetClipboardText );
+						publish( GAMESCOPE_SELECTION_PRIMARY, SDL_SetPrimarySelectionText );
 					}
 					else if ( event.type == GetUserEventIndex( GAMESCOPE_SDL_EVENT_TITLE ) )
 					{
