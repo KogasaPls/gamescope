@@ -192,9 +192,21 @@ extern pid_t focusWindow_pid;
 extern std::atomic<std::shared_ptr<std::string>> focusWindow_engine;
 
 void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_server);
+uint64_t gamescope_begin_selection_transfer( GamescopeSelection selection );
+bool gamescope_selection_transfer_current( GamescopeSelection selection, uint64_t generation );
 void gamescope_set_selection(std::string contents, GamescopeSelection eSelection);
 // Text a Wayland client copied, for the steamcompmgr thread to apply. Null drops one not applied yet.
 void gamescope_set_selection_from_wayland(std::shared_ptr<std::string> contents);
+// Applies a selection imported from the host, for callers that already hold
+// the wlserver lock; waylock is not recursive. sMimeType names the encoding of
+// contents, which the conversions served from it are typed by. Empty contents
+// also withdraw the host text offered to Wayland clients.
+void gamescope_set_selection_locked(std::string contents, std::string sMimeType, GamescopeSelection eSelection);
+// Withdraw only mirrors of host text while its replacement is pending.
+void gamescope_withdraw_host_selection_locked(GamescopeSelection eSelection);
+// Record the bytes a nested client copied, which a backend has published to
+// the host, and take the selection wherever no other client holds it.
+void gamescope_set_selection_contents(std::string contents, std::string sMimeType, GamescopeSelection eSelection);
 void gamescope_set_reshade_effect(std::string effect_path);
 void gamescope_clear_reshade_effect();
 
