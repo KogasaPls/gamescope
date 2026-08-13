@@ -66,6 +66,7 @@
 #include "log.hpp"
 #include "ime.hpp"
 #include "xwayland_ctx.hpp"
+#include "wayland_selection_helpers.hpp"
 #include "refresh_rate.h"
 #include "InputEmulation.h"
 #include "commit.h"
@@ -2403,15 +2404,6 @@ void wlserver_set_keyboard_layout( const char *pszLayout )
 // Clipboard bridge
 ///////////////////////////
 
-static const char *const s_pszClipboardTextMimeTypes[] =
-{
-	"text/plain;charset=utf-8",
-	"UTF8_STRING",
-	"text/plain",
-	"TEXT",
-	"STRING",
-};
-
 static constexpr size_t k_uMaxClipboardSize = 16 * 1024 * 1024;
 
 // Text of the selection that is currently set on the seat, as far as we know.
@@ -2421,6 +2413,7 @@ static std::string s_sWaylandClipboard;
 struct wlserver_clipboard_source : wlr_data_source
 {
 	std::shared_ptr<const std::string> pContents;
+	bool bFromHost = false;
 };
 
 struct wlserver_clipboard_write
@@ -2482,9 +2475,20 @@ static int wlserver_clipboard_write_handle( int nFd, uint32_t uMask, void *pData
 	return 0;
 }
 
+static std::span<const char *const> wlserver_clipboard_types( const wlr_data_source *pSource )
+{
+	return { static_cast<const char *const *>( pSource->mime_types.data ), pSource->mime_types.size / sizeof( char * ) };
+}
+
 static void wlserver_clipboard_source_send( struct wlr_data_source *pWlrSource, const char *pszMimeType, int32_t nFd )
 {
 	wlserver_clipboard_source *pSource = static_cast<wlserver_clipboard_source *>( pWlrSource );
+	const auto mimeTypes = wlserver_clipboard_types( pSource );
+	if ( std::ranges::find( mimeTypes, std::string_view( pszMimeType ) ) == mimeTypes.end() )
+	{
+		close( nFd );
+		return;
+	}
 
 	// Non-blocking, so a slow reader can't stall the Wayland thread.
 	fcntl( nFd, F_SETFL, fcntl( nFd, F_GETFL ) | O_NONBLOCK );
@@ -2541,14 +2545,28 @@ static void wlserver_clipboard_read_finish( wlserver_clipboard_read *pRead, bool
 	delete pRead;
 }
 
-void wlserver_set_clipboard( const std::string &sContents )
+static void wlserver_set_clipboard_locked( const std::string &sContents, std::optional<std::string_view> hostMime = {} )
 {
-	if ( sContents.empty() )
+	assert( wlserver_is_lock_held() );
+
+	if ( !wlserver.wlr.seat || sContents.empty() )
 		return;
 
-	wlserver_lock();
-
-	if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
+	wlr_data_source *pCurrent = wlserver.wlr.seat->selection_source;
+	const auto mimeTypes = gamescope::wayland_selection::NestedClipboardMimeTypes(
+		hostMime.value_or( gamescope::wayland_selection::k_szUtf8MimeType ), sContents );
+	// A nested client can retain its own equal-text copy. A bridge source
+	// can be reused only if it already offers the right encodings.
+	if ( pCurrent && sContents == s_sWaylandClipboard &&
+	     ( ( !hostMime && pCurrent->impl != &s_ClipboardSourceImpl ) ||
+	       std::ranges::equal( wlserver_clipboard_types( pCurrent ), mimeTypes,
+	           []( const char *a, const char *b ) { return strcmp( a, b ) == 0; } ) ) )
+	{
+		// Equal bytes can become a nested X copy, or become a host import.
+		if ( pCurrent->impl == &s_ClipboardSourceImpl )
+			static_cast<wlserver_clipboard_source *>( pCurrent )->bFromHost = hostMime.has_value();
+	}
+	else
 	{
 		// Ours supersedes a client copy that is still being read or waiting on steamcompmgr.
 		if ( s_pClipboardRead )
@@ -2558,8 +2576,9 @@ void wlserver_set_clipboard( const std::string &sContents )
 		wlserver_clipboard_source *pSource = new wlserver_clipboard_source;
 		wlr_data_source_init( pSource, &s_ClipboardSourceImpl );
 		pSource->pContents = std::make_shared<const std::string>( sContents );
+		pSource->bFromHost = hostMime.has_value();
 
-		for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
+		for ( const char *pszMimeType : mimeTypes )
 		{
 			char **ppMimeType = (char **) wl_array_add( &pSource->mime_types, sizeof( char * ) );
 			if ( ppMimeType )
@@ -2569,8 +2588,38 @@ void wlserver_set_clipboard( const std::string &sContents )
 		s_sWaylandClipboard = sContents;
 		wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
 	}
+}
 
+void wlserver_set_clipboard( const std::string &sContents )
+{
+	wlserver_lock();
+	wlserver_set_clipboard_locked( sContents );
 	wlserver_unlock();
+}
+
+void wlserver_set_host_clipboard_locked( const std::string &sContents, const std::string &sMimeType )
+{
+	assert( wlserver_is_lock_held() );
+
+	if ( !wlserver.wlr.seat )
+		return;
+
+	if ( !sContents.empty() )
+	{
+		wlserver_set_clipboard_locked( sContents, sMimeType );
+		return;
+	}
+
+	wlr_data_source *pCurrent = wlserver.wlr.seat->selection_source;
+	if ( !pCurrent || pCurrent->impl != &s_ClipboardSourceImpl )
+		return;
+
+	wlserver_clipboard_source *pSource = static_cast<wlserver_clipboard_source *>( pCurrent );
+	if ( pSource->bFromHost )
+	{
+		s_sWaylandClipboard.clear();
+		wlr_seat_set_selection( wlserver.wlr.seat, nullptr, wl_display_next_serial( wlserver.display ) );
+	}
 }
 
 static int wlserver_clipboard_read_handle( int nFd, uint32_t uMask, void *pData )
@@ -2625,7 +2674,7 @@ static void wlserver_handle_request_set_selection( struct wl_listener *pListener
 	const char *pszMimeType = nullptr;
 	char **ppOffered = (char **) pEvent->source->mime_types.data;
 	size_t uOffered = pEvent->source->mime_types.size / sizeof( char * );
-	for ( const char *pszWanted : s_pszClipboardTextMimeTypes )
+	for ( const char *pszWanted : gamescope::wayland_selection::k_NestedClipboardMimeTypes )
 	{
 		for ( size_t i = 0; i < uOffered && !pszMimeType; i++ )
 		{
