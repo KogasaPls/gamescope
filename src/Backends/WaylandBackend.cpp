@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
+#include "xkb_modifier_helpers.hpp"
 #include <libdecor.h>
 
 #include "wlr_begin.hpp"
@@ -568,7 +569,7 @@ namespace gamescope
         uint32_t m_uFakeTimestamp = 0;
 
         xkb_context *m_pXkbContext = nullptr;
-        xkb_keymap *m_pXkbKeymap = nullptr;
+        std::shared_ptr<const xkb_modifiers::KeymapNames> m_pKeymapNames;
 
         uint32_t m_uKeyModifiers = 0;
         uint32_t m_uModMask[ GAMESCOPE_WAYLAND_MOD_COUNT ];
@@ -3379,11 +3380,14 @@ namespace gamescope
             return;
         }
 
-        xkb_keymap_unref( m_pXkbKeymap );
-        m_pXkbKeymap = pKeymap;
+        defer( xkb_keymap_unref( pKeymap ) );
+        m_pKeymapNames = std::make_shared<const xkb_modifiers::KeymapNames>( pKeymap );
 
         for ( uint32_t i = 0; i < GAMESCOPE_WAYLAND_MOD_COUNT; i++ )
-            m_uModMask[ i ] = 1u << xkb_keymap_mod_get_index( m_pXkbKeymap, WaylandModifierToXkbModifierName( ( WaylandModifierIndex ) i ) );
+        {
+            const xkb_mod_index_t uIndex = xkb_keymap_mod_get_index( pKeymap, WaylandModifierToXkbModifierName( ( WaylandModifierIndex ) i ) );
+            m_uModMask[ i ] = uIndex < 32 ? ( 1u << uIndex ) : 0u;
+        }
     }
     void CWaylandInputThread::Wayland_Keyboard_Enter( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys )
     {
@@ -3429,9 +3433,9 @@ namespace gamescope
         if ( !m_bKeyboardEntered )
             return;
 
-        wlserver_emit( [uModsDepressed, uModsLatched, uModsLocked, uGroup]
+        wlserver_emit( [names = m_pKeymapNames, uModsDepressed, uModsLatched, uModsLocked, uGroup]
         {
-            wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, uGroup );
+            wlserver_modifiers( names.get(), uModsDepressed, uModsLatched, uModsLocked, uGroup );
         } );
     }
     void CWaylandInputThread::Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay )
