@@ -10,6 +10,7 @@
 #include "refresh_rate.h"
 #include "waitable.h"
 #include "Utils/TempFiles.h"
+#include "window_icon.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -168,7 +169,7 @@ namespace gamescope
         return outState;
     }
 
-    static int CreateShmBuffer( uint32_t uSize, void *pData )
+    static int CreateShmBuffer( uint32_t uSize, const void *pData )
     {
         char szShmBufferPath[ PATH_MAX ];
         int nFd = MakeTempFile( szShmBufferPath, k_szGamescopeTempShmTemplate );
@@ -1297,22 +1298,18 @@ namespace gamescope
         if ( !m_pBackend->GetToplevelIconManager() )
             return;
 
-        if ( uIconPixels && uIconPixels->size() >= 3 )
-        {
-            xdg_toplevel_icon_v1 *pIcon = xdg_toplevel_icon_manager_v1_create_icon( m_pBackend->GetToplevelIconManager() );
-            if ( !pIcon )
-            {
-                xdg_log.errorf( "Failed to create xdg_toplevel_icon_v1" );
-                return;
-            }
-            defer( xdg_toplevel_icon_v1_destroy( pIcon ) );
+        std::optional<window_icon::WindowIcon> oIcon;
+        if ( uIconPixels )
+            oIcon = window_icon::ParseWindowIcon( *uIconPixels, true );
 
-            const uint32_t uWidth  = ( *uIconPixels )[0];
-            const uint32_t uHeight = ( *uIconPixels )[1];
+        if ( oIcon )
+        {
+            const uint32_t uWidth  = oIcon->uWidth;
+            const uint32_t uHeight = oIcon->uHeight;
 
             const uint32_t uStride = uWidth * 4;
             const uint32_t uSize   = uStride * uHeight;
-            int32_t nFd = CreateShmBuffer( uSize, &( *uIconPixels )[2] );
+            int32_t nFd = CreateShmBuffer( uSize, oIcon->pixels.data() );
             if ( nFd < 0 )
             {
                 xdg_log.errorf( "Failed to create/map shm buffer" );
@@ -1325,6 +1322,14 @@ namespace gamescope
 
             wl_buffer *pBuffer = wl_shm_pool_create_buffer( pPool, 0, uWidth, uHeight, uStride, WL_SHM_FORMAT_ARGB8888 );
             defer( wl_buffer_destroy( pBuffer ) );
+
+            xdg_toplevel_icon_v1 *pIcon = xdg_toplevel_icon_manager_v1_create_icon( m_pBackend->GetToplevelIconManager() );
+            if ( !pIcon )
+            {
+                xdg_log.errorf( "Failed to create xdg_toplevel_icon_v1" );
+                return;
+            }
+            defer( xdg_toplevel_icon_v1_destroy( pIcon ) );
 
             xdg_toplevel_icon_v1_add_buffer( pIcon, pBuffer, 1 );
 
