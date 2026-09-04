@@ -224,6 +224,13 @@ struct steamcompmgr_win_t {
 		XRaiseWindow(xwayland().ctx->dpy, xwayland().id);
 	}
 
+	bool IsMapped() const
+	{
+		if ( type == steamcompmgr_win_type_t::XWAYLAND )
+			return xwayland().a.map_state == IsViewable;
+		return xdg().surface.mapped;
+	}
+
 	Rect GetGeometry() const
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
