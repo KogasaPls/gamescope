@@ -3080,7 +3080,7 @@ static void carry_override_underlay( focus_t *pFocus, steamcompmgr_win_t *pPrevi
 // Synthetic focus for the capture stream, connector fields never populated.
 static global_focus_t s_PipewireFocus{};
 
-static void paint_pipewire()
+static bool paint_pipewire()
 {
 	static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
 
@@ -3097,7 +3097,7 @@ static void paint_pipewire()
 		s_pPipewireBuffer = dequeue_pipewire_buffer();
 
 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
-		return;
+		return false;
 
 	struct FrameInfo_t frameInfo = {};
 	frameInfo.applyOutputColorMgmt = true;
@@ -3155,11 +3155,11 @@ static void paint_pipewire()
 	}
 
 	if ( !pFocus->focusWindow )
-		return;
+		return false;
 
 	const bool bAppIdMatches = !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
 	if ( !bAppIdMatches )
-		return;
+		return false;
 
 	steamcompmgr_win_t *pExternalOverlay = ( !ulFocusAppId && pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->opacity )
 		? pFocus->externalOverlayWindow : nullptr;
@@ -3216,7 +3216,7 @@ static void paint_pipewire()
 	     ulExternalOverlayState == s_ulLastExternalOverlayState &&
 	     ulOverlayCommitId == s_ulLastOverlayCommitId &&
 	     uOverlayOpacity == s_uLastOverlayOpacity )
-		return;
+		return false;
 
 	s_ulLastFocusCommitId = ulFocusCommitId;
 	s_ulLastOverrideCommitId = ulOverrideCommitId;
@@ -3331,6 +3331,7 @@ static void paint_pipewire()
 		push_pipewire_buffer( s_pPipewireBuffer );
 		s_pPipewireBuffer = nullptr;
 	}
+	return oPipewireSequence.has_value();
 }
 #endif
 
@@ -11985,7 +11986,7 @@ steamcompmgr_main(int argc, char **argv)
 #if HAVE_PIPEWIRE
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
 		if ( vblank && pipewire_is_streaming() )
-			paint_pipewire();
+			pipewire_capture_if_due( GetVBlankTimer().GetRefresh(), paint_pipewire );
 #endif
 
 		update_vrr_atoms(root_ctx, false, &flush_root);
