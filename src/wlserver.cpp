@@ -2101,6 +2101,9 @@ static void wlserver_destroy_display()
 }
 
 static bool wlsession_create( void ) {
+	// Let input bursts queue while Xwayland is temporarily busy.
+	wl_display_set_default_max_buffer_size( wlserver.display, 1024 * 1024 );
+
 	wlserver.wlr.headless_backend = wlr_headless_backend_create( wlserver.event_loop );
 
 	wl_display_set_global_filter(wlserver.display, filter_global, nullptr);
