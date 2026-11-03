@@ -8142,10 +8142,10 @@ handle_io_error(Display *dpy)
 {
 	// A group-wide interrupt reaches Xwayland at the same moment it reaches us, so give
 	// an in-flight shutdown up to 100ms to announce itself before calling this fatal.
-	for ( int i = 0; g_bRun && i < 20; i++ )
+	for ( int i = 0; g_bRun && !g_bShutdownRequested && i < 20; i++ )
 		sleep_for_nanos( 5'000'000ul );
 
-	if ( !g_bRun )
+	if ( !g_bRun || g_bShutdownRequested )
 	{
 		xwm_log.infof("X11 I/O error while shutting down, exiting.");
 		_exit(0);
@@ -9978,8 +9978,6 @@ static bool mangoapp_per_connector()
 	return g_bLaunchMangoapp && GetBackend()->UsesVirtualConnectors() && cv_mangoapp_per_connector;
 }
 
-extern void ShutdownGamescope();
-
 gamescope::ConVar<bool> cv_shutdown_on_primary_child_death( "shutdown_on_primary_child_death", true, "Should gamescope shutdown when the primary application launched in it was shut down?" );
 static LogScope s_LaunchLogScope( "launch" );
 
@@ -10060,7 +10058,7 @@ void LaunchNestedChildren( char **ppPrimaryChildArgv )
 			s_LaunchLogScope.infof( "Primary child shut down!" );
 
 			if ( cv_shutdown_on_primary_child_death )
-				ShutdownGamescope();
+				RequestOrderedShutdown();
 		});
 		waitThread.detach();
 	}
