@@ -3083,6 +3083,7 @@ static global_focus_t s_PipewireFocus{};
 static bool paint_pipewire()
 {
 	static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
+	const uint64_t ulCaptureGeneration = pipewire_capture_generation();
 
 	// If the stream stopped/changed, and the underlying pw_buffer was thus
 	// destroyed, then destroy this buffer and grab a new one.
@@ -3188,15 +3189,6 @@ static bool paint_pipewire()
 	const uint64_t ulOverlayCommitId = window_last_done_commit_id( pOverlay );
 	const uint32_t uOverlayOpacity = ulOverlayCommitId ? pOverlay->opacity : 0;
 
-	// If the commits are the same as they were last time, don't repaint and don't push a new buffer on the stream.
-	static uint64_t s_ulLastFocusCommitId = 0;
-	static uint64_t s_ulLastOverrideCommitId = 0;
-	static uint64_t s_ulLastUnderlayCommitId = 0;
-	static uint64_t s_ulLastDecorationCommitId = 0;
-	static uint64_t s_ulLastExternalOverlayState = 0;
-	static uint64_t s_ulLastOverlayCommitId = 0;
-	static uint32_t s_uLastOverlayOpacity = 0;
-
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
 	// Combine the underlay and decoration commits so damage to any of them, or a change
@@ -3209,22 +3201,13 @@ static bool paint_pipewire()
 	for ( steamcompmgr_win_t *decoration : pFocus->decorationWindows )
 		ulDecorationCommitId = ulDecorationCommitId * 31 + window_last_done_commit_id( decoration );
 
-	if ( ulFocusCommitId == s_ulLastFocusCommitId &&
-	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
-	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
-	     ulDecorationCommitId == s_ulLastDecorationCommitId &&
-	     ulExternalOverlayState == s_ulLastExternalOverlayState &&
-	     ulOverlayCommitId == s_ulLastOverlayCommitId &&
-	     uOverlayOpacity == s_uLastOverlayOpacity )
+	// A new consumer or buffer format needs a first frame even on a static desktop.
+	const std::array captureFrame = { ulCaptureGeneration, s_pPipewireBuffer->format_generation,
+		ulFocusCommitId, ulOverrideCommitId, ulUnderlayCommitId, ulDecorationCommitId,
+		ulExternalOverlayState, ulOverlayCommitId, uint64_t( uOverlayOpacity ) };
+	static std::optional<std::array<uint64_t, 9>> lastSubmittedFrame;
+	if ( lastSubmittedFrame == captureFrame )
 		return false;
-
-	s_ulLastFocusCommitId = ulFocusCommitId;
-	s_ulLastOverrideCommitId = ulOverrideCommitId;
-	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
-	s_ulLastDecorationCommitId = ulDecorationCommitId;
-	s_ulLastExternalOverlayState = ulExternalOverlayState;
-	s_ulLastOverlayCommitId = ulOverlayCommitId;
-	s_uLastOverlayOpacity = uOverlayOpacity;
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
 	uint32_t uHeight = s_pPipewireBuffer->texture->height();
@@ -3330,6 +3313,7 @@ static bool paint_pipewire()
 
 		push_pipewire_buffer( s_pPipewireBuffer );
 		s_pPipewireBuffer = nullptr;
+		lastSubmittedFrame = captureFrame;
 	}
 	return oPipewireSequence.has_value();
 }
