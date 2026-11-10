@@ -8702,6 +8702,11 @@ steamcompmgr_exit(void)
 		}
 	}
 
+#if HAVE_PIPEWIRE
+	// The stream thread makes textures and asks the backend about them.
+	shutdown_pipewire();
+#endif
+
 	g_VirtualConnectorFocuses.clear();
 
 	vulkan_present_wait_shutdown();
