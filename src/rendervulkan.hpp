@@ -218,6 +218,7 @@ private:
 	bool m_bExternal = false;
 	bool m_bTransferSrc = false;
 	bool m_bOutputImage = false;
+	bool m_bOwnsImage = false;
 
 	uint32_t m_drmFormat = DRM_FORMAT_INVALID;
 
