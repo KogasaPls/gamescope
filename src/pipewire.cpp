@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <xf86drm.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "main.hpp"
+#include "pipewire_capture_event.hpp"
 #include "pipewire.hpp"
 #include "pipewire_capture_size.hpp"
 #include "log.hpp"
@@ -39,7 +41,7 @@ static std::condition_variable s_ThreadExitCond;
 
 // Pending buffer for PipeWire → steamcompmgr
 static std::atomic<struct pipewire_buffer *> out_buffer;
-// Pending buffer for steamcompmgr → PipeWire
+// The single submitted buffer owned by the PipeWire thread until it queues it.
 static std::atomic<struct pipewire_buffer *> in_buffer;
 
 // Requested capture size
@@ -324,25 +326,22 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 			pwr_log.errorf("pw_stream_update_params failed");
 		}
 	}
+}
 
-	struct pipewire_buffer *buffer = in_buffer.exchange(nullptr);
-	if (buffer != nullptr) {
-		// We now completely own the buffer, it's no longer shared with the
-		// steamcompmgr thread.
+static void queue_completed_buffer(struct pipewire_state *state, struct pipewire_buffer *buffer)
+{
 
-		buffer->copying = false;
-
-		if (buffer->buffer != nullptr) {
-			copy_buffer(state, buffer);
-
-			int ret = pw_stream_queue_buffer(state->stream, buffer->buffer);
-			if (ret < 0) {
-				pwr_log.errorf("pw_stream_queue_buffer failed");
-			}
-		} else {
-			destroy_buffer(buffer);
-		}
+	// This is the only thread that removes a submitted buffer while running.
+	in_buffer.store(nullptr);
+	buffer->copying = false;
+	if (buffer->buffer == nullptr) {
+		destroy_buffer(buffer);
+		return;
 	}
+
+	copy_buffer(state, buffer);
+	if (pw_stream_queue_buffer(state->stream, buffer->buffer) < 0)
+		pwr_log.errorf("pw_stream_queue_buffer failed");
 }
 
 static void stream_handle_state_changed(void *data, enum pw_stream_state old_stream_state, enum pw_stream_state stream_state, const char *error)
@@ -730,6 +729,7 @@ static bool reconnect_stream(struct pipewire_state *state)
 enum pipewire_event_type {
 	EVENT_PIPEWIRE,
 	EVENT_NUDGE,
+	EVENT_CAPTURE,
 	EVENT_COUNT // keep last
 };
 
@@ -737,6 +737,8 @@ static void run_pipewire(struct pipewire_state *state)
 {
 	pthread_setname_np( pthread_self(), "gamescope-pw" );
 
+	gamescope::pipewire_capture::CompletionEvent capture;
+	std::unique_ptr<gamescope::CTimeline> timeline;
 	struct pollfd pollfds[] = {
 		[EVENT_PIPEWIRE] = {
 			.fd = pw_loop_get_fd(state->loop),
@@ -746,13 +748,20 @@ static void run_pipewire(struct pipewire_state *state)
 			.fd = nudgePipe[0],
 			.events = POLLIN,
 		},
+		[EVENT_CAPTURE] = {
+			.fd = -1,
+			.events = POLLIN,
+		},
 	};
 
 	// Tested before blocking too: dispatch_nudge() may have drained the nudge
 	// that shutdown_pipewire() wrote after setting the flag.
 	while (!s_bQuit) {
-		int ret = poll(pollfds, EVENT_COUNT, -1);
+		pollfds[EVENT_CAPTURE].fd = capture.PollFd();
+		int ret = poll(pollfds, EVENT_COUNT, capture.Timeout(in_buffer.load() != nullptr));
 		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
 			pwr_log.errorf_errno("poll failed");
 			break;
 		}
@@ -785,6 +794,24 @@ static void run_pipewire(struct pipewire_state *state)
 		if (state->needs_reconnect && !reconnect_stream(state)) {
 			break;
 		}
+
+		if (!capture.ShouldCheck(pollfds[EVENT_CAPTURE].revents))
+			continue;
+
+		// The event only wakes us. The Vulkan host wait still establishes
+		// visibility of the mapped capture before the CPU reads it.
+		if (auto *buffer = in_buffer.load()) {
+			if (vulkan_poll_sequence(buffer->capture_sequence)) {
+				queue_completed_buffer(state, buffer);
+			} else {
+				capture.Arm([&](int fd) {
+					if (!timeline)
+						timeline = g_device.exportSubmissionTimeline();
+					return timeline && drmSyncobjEventfd(timeline->GetDrmRenderFD(),
+						timeline->GetSyncobjHandle(), buffer->capture_sequence, fd, 0) == 0;
+				});
+			}
+		}
 	}
 
 	pwr_log.infof("exiting");
@@ -798,6 +825,10 @@ static void run_pipewire(struct pipewire_state *state)
 	{
 		std::lock_guard<std::mutex> exitLock(s_ThreadExitLock);
 		s_bThreadRunning = false;
+		// pw_stream_destroy has detached the buffer. The GPU command keeps
+		// its own texture reference until compositor garbage collection.
+		if (auto *buffer = in_buffer.exchange(nullptr))
+			destroy_buffer(buffer);
 	}
 	s_ThreadExitCond.notify_all();
 }
@@ -900,6 +931,9 @@ bool pipewire_is_streaming()
 
 void pipewire_capture_if_due(int nRefreshmHz, const std::function<bool()> &capture)
 {
+	if (in_buffer.load())
+		return;
+
 	const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::steady_clock::now().time_since_epoch()).count();
 	const uint64_t refreshPeriod = nRefreshmHz > 0 ? 1'000'000'000'000ull / nRefreshmHz : 0;
@@ -915,14 +949,20 @@ struct pipewire_buffer *dequeue_pipewire_buffer(void)
 	return out_buffer.exchange(nullptr);
 }
 
-void push_pipewire_buffer(struct pipewire_buffer *buffer)
+void push_pipewire_buffer(struct pipewire_buffer *buffer, uint64_t sequence)
 {
-	struct pipewire_buffer *old = in_buffer.exchange(buffer);
-	if ( old != nullptr )
-	{
-		pwr_log.errorf_errno("push_pipewire_buffer: Already had a buffer?!");
+	buffer->capture_sequence = sequence;
+	// steamcompmgr is the sole producer and only paints with an empty slot.
+	[[maybe_unused]] auto *old = in_buffer.exchange(buffer);
+	assert(old == nullptr);
+
+	if (s_bThreadRunning) {
+		nudge_pipewire();
+	} else if (in_buffer.compare_exchange_strong(buffer, nullptr)) {
+		// Publication raced stream destruction, and the worker did not
+		// take this buffer in its exit cleanup.
+		destroy_buffer(buffer);
 	}
-	nudge_pipewire();
 }
 
 void nudge_pipewire(void)
