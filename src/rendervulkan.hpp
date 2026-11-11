@@ -484,6 +484,7 @@ void vulkan_present_to_window( void );
 void vulkan_present_wait_shutdown( void );
 
 void vulkan_garbage_collect( void );
+bool vulkan_poll_sequence( uint64_t sequence );
 bool vulkan_remake_swapchain( void );
 bool vulkan_remake_output_images( void );
 bool acquire_next_image( void );
@@ -736,6 +737,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(GetPhysicalDeviceQueueFamilyProperties) \
 	VK_FUNC(GetPhysicalDeviceProperties) \
 	VK_FUNC(GetPhysicalDeviceProperties2) \
+	VK_FUNC(GetPhysicalDeviceExternalSemaphoreProperties) \
 	VK_FUNC(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
 	VK_FUNC(GetPhysicalDeviceSurfaceFormatsKHR) \
 	VK_FUNC(GetPhysicalDeviceSurfacePresentModesKHR) \
@@ -850,6 +852,9 @@ public:
 	std::unique_ptr<CVulkanCmdBuffer> commandBuffer();
 	uint64_t submit( std::unique_ptr<CVulkanCmdBuffer> cmdBuf);
 	uint64_t submitInternal( CVulkanCmdBuffer* cmdBuf );
+	VkResult waitForSequence(uint64_t sequence, uint64_t timeout);
+	bool supportsTimelineExport();
+	std::unique_ptr<gamescope::CTimeline> exportSubmissionTimeline();
 	void wait(uint64_t sequence, bool reset = true);
 	void waitIdle(bool reset = true);
 	void garbageCollect();
@@ -966,6 +971,7 @@ protected:
 	uint32_t m_uploadBufferOffset = 0;
 
 	VkSemaphore m_scratchTimelineSemaphore;
+	bool m_bSubmissionExportable = false;
 	std::atomic<uint64_t> m_submissionSeqNo = { 0 };
 	std::vector<std::unique_ptr<CVulkanCmdBuffer>> m_unusedCmdBufs;
 	std::map<uint64_t, std::unique_ptr<CVulkanCmdBuffer>> m_pendingCmdBufs;
