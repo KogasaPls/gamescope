@@ -1013,6 +1013,27 @@ bool CVulkanDevice::createShaders()
 	return true;
 }
 
+bool CVulkanDevice::supportsTimelineExport()
+{
+	if ( drmRenderFd() < 0 )
+		return false;
+
+	const VkSemaphoreTypeCreateInfo type = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+		.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+	};
+	const VkPhysicalDeviceExternalSemaphoreInfo info = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+		.pNext = &type,
+		.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkExternalSemaphoreProperties properties = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+	};
+	vk.GetPhysicalDeviceExternalSemaphoreProperties( physDev(), &info, &properties );
+	return properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+}
+
 bool CVulkanDevice::createScratchResources()
 {
 	std::vector<VkDescriptorSetLayout> descriptorSetLayouts(m_descriptorSets.size(), m_descriptorSetLayout);
@@ -1082,6 +1103,26 @@ bool CVulkanDevice::createScratchResources()
 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
 		.pNext = &timelineCreateInfo,
 	};
+
+#if HAVE_PIPEWIRE
+	// The capture worker can ask DRM for an event on the same timeline
+	// we already signal. Keep an ordinary timeline on other drivers.
+	if ( supportsTimelineExport() )
+	{
+		const VkExportSemaphoreCreateInfo exportInfo = {
+			.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+			.pNext = &timelineCreateInfo,
+			.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+		};
+		semCreateInfo.pNext = &exportInfo;
+		if ( vk.CreateSemaphore( device(), &semCreateInfo, nullptr, &m_scratchTimelineSemaphore ) == VK_SUCCESS )
+		{
+			m_bSubmissionExportable = true;
+			return true;
+		}
+		semCreateInfo.pNext = &timelineCreateInfo;
+	}
+#endif
 
 	res = vk.CreateSemaphore( device(), &semCreateInfo, NULL, &m_scratchTimelineSemaphore );
 	if ( res != VK_SUCCESS )
@@ -1442,7 +1483,7 @@ VulkanTimelineSemaphore_t::~VulkanTimelineSemaphore_t()
 	}
 }
 
-int VulkanTimelineSemaphore_t::GetFd() const
+static int ExportSemaphoreFd( CVulkanDevice *pDevice, VkSemaphore pVkSemaphore )
 {
 	const VkSemaphoreGetFdInfoKHR semaphoreGetInfo =
 	{
@@ -1460,6 +1501,26 @@ int VulkanTimelineSemaphore_t::GetFd() const
 	}
 
 	return nFd;
+}
+
+int VulkanTimelineSemaphore_t::GetFd() const
+{
+	return ExportSemaphoreFd( pDevice, pVkSemaphore );
+}
+
+std::unique_ptr<gamescope::CTimeline> CVulkanDevice::exportSubmissionTimeline()
+{
+	if ( !m_bSubmissionExportable )
+		return nullptr;
+
+	const int fd = ExportSemaphoreFd( this, m_scratchTimelineSemaphore );
+	if ( fd < 0 )
+		return nullptr;
+
+	auto timeline = std::make_unique<gamescope::CTimeline>( fd );
+	if ( !timeline->IsValid() )
+		return nullptr;
+	return timeline;
 }
 
 std::shared_ptr<VulkanTimelineSemaphore_t> CVulkanDevice::CreateTimelineSemaphore( uint64_t ulStartPoint, bool bShared )
@@ -1584,11 +1645,8 @@ void CVulkanCmdBuffer::AddReleasePoint( std::shared_ptr<gamescope::CReleaseTimel
 	m_releasePoints.emplace_back( std::move( pReleasePoint ) );
 }
 
-void CVulkanDevice::wait(uint64_t sequence, bool reset)
+VkResult CVulkanDevice::waitForSequence(uint64_t sequence, uint64_t timeout)
 {
-	if (m_submissionSeqNo == sequence)
-		m_uploadBufferOffset = 0;
-
 	VkSemaphoreWaitInfo waitInfo = {
 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
 		.semaphoreCount = 1,
@@ -1596,7 +1654,15 @@ void CVulkanDevice::wait(uint64_t sequence, bool reset)
 		.pValues = &sequence,
 	} ;
 
-	vk_check( vk.WaitSemaphores( device(), &waitInfo, ~0ull ) );
+	return vk.WaitSemaphores( device(), &waitInfo, timeout );
+}
+
+void CVulkanDevice::wait(uint64_t sequence, bool reset)
+{
+	if (m_submissionSeqNo == sequence)
+		m_uploadBufferOffset = 0;
+
+	vk_check( waitForSequence(sequence, UINT64_MAX) );
 
 	if (reset)
 		resetCmdBuffers(sequence);
@@ -4713,6 +4779,18 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 void vulkan_wait( uint64_t ulSeqNo, bool bReset )
 {
 	return g_device.wait( ulSeqNo, bReset );
+}
+
+bool vulkan_poll_sequence( uint64_t sequence )
+{
+	// Keep the host semaphore wait for mapped captures. Command-buffer
+	// recycling remains on the compositor thread.
+	const VkResult result = g_device.waitForSequence( sequence, 0 );
+	if ( result == VK_TIMEOUT )
+		return false;
+
+	vk_check( result );
+	return true;
 }
 
 bool vulkan_has_drm_props()
