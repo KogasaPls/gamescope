@@ -37,8 +37,10 @@ namespace gamescope
 		std::optional<uint64_t> serial;
 		uint64_t target = 0;
 		uint32_t flags = 0;
-		bool legacy = false;
+		std::optional<VkPresentTimeGOOGLE> google_feedback;
 		std::shared_ptr<PresentTimingRoute> route;
+
+		bool HasFeedback() const { return serial.has_value() || google_feedback.has_value(); }
 	};
 }
 
