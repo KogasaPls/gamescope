@@ -9,6 +9,23 @@ namespace gamescope
     constexpr uint32_t k_uPresentTimingRelative = 1;
     constexpr uint32_t k_uPresentTimingNearest = 2;
 
+    constexpr uint32_t k_uPresentTimingGenerated = 4;
+
+    struct PresentTimingAnchor
+    {
+        uint64_t time = 0;
+        uint64_t grid = 0;
+
+        void Latch( uint32_t flags, uint64_t predicted, uint64_t refreshGrid )
+        {
+            if ( !( flags & k_uPresentTimingGenerated ) )
+            {
+                time = predicted;
+                grid = refreshGrid;
+            }
+        }
+    };
+
     inline uint64_t SaturatingPresentAdd( uint64_t a, uint64_t b )
     {
         return a > UINT64_MAX - b ? UINT64_MAX : a + b;
@@ -16,7 +33,7 @@ namespace gamescope
 
     inline uint64_t ResolvePresentTarget( uint64_t target, uint32_t flags, uint64_t previous )
     {
-        if ( flags & k_uPresentTimingRelative )
+        if ( target && ( flags & k_uPresentTimingRelative ) )
             return previous ? SaturatingPresentAdd( previous, target ) : 0;
         return target;
     }
@@ -29,16 +46,28 @@ namespace gamescope
     }
 
     // Each flip re-anchors the vblank grid, so count refreshes from an anchor on the same grid.
-    inline bool PresentTargetReached( uint64_t threshold, uint64_t predicted, uint64_t anchor, uint64_t anchorGrid, uint64_t grid )
+    inline bool PresentTargetReached( uint64_t threshold, uint64_t predicted, uint64_t anchor, uint64_t anchorGrid, uint64_t grid, uint32_t milliHz = 0 )
     {
         if ( !anchor || !grid || anchorGrid != grid )
             return threshold <= predicted;
         if ( threshold <= anchor )
             return true;
         const uint64_t span = threshold - anchor;
-        const uint64_t required = span / grid + ( span % grid != 0 );
         const uint64_t elapsed = predicted > anchor ? predicted - anchor : 0;
-        return elapsed / grid + ( elapsed % grid >= ( grid + 1 ) / 2 ) >= required;
+        const uint64_t cycles = elapsed / grid + ( elapsed % grid >= ( grid + 1 ) / 2 );
+        // Apps may request an exact multiple of the advertised integer refresh duration.
+        if ( !milliHz || span % grid == 0 )
+            return cycles >= span / grid + ( span % grid != 0 );
+
+        // Compare the requested nanoseconds to cycles * 10^12 / milliHz. Three 120 Hz
+        // refreshes are exactly 25 ms even though the reported period rounds down.
+        // Split the product so even a UINT64_MAX target needs no wider integer.
+        constexpr uint64_t scale = 1'000'000'000'000;
+        const uint64_t whole = scale / milliHz, remainder = scale % milliHz;
+        if ( cycles > span / whole )
+            return true;
+        const uint64_t fraction = ( cycles / milliHz ) * remainder + ( cycles % milliHz ) * remainder / milliHz;
+        return span - cycles * whole <= fraction;
     }
 
     inline uint64_t PredictFixedPresentTime( uint64_t now, uint64_t target, uint64_t interval )
