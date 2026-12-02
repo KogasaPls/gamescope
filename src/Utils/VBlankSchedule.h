@@ -14,6 +14,8 @@ namespace gamescope
         uint64_t ulScheduledWakeupPoint = 0;
         // Refresh period the target was stepped with, zero when unknown.
         uint64_t ulRefreshCycle = 0;
+        // Nominal mode rate that produced the rounded cycle, zero for a measured interval.
+        uint32_t uRefreshRateMilliHz = 0;
     };
 
     namespace VBlank

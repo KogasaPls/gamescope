@@ -217,7 +217,7 @@ namespace gamescope
 				VBlankDebugSpew( ulOffset, ulDrawTime, ulRedZone );
 		}
 
-		return VBlank::Next(
+		auto next = VBlank::Next(
 		{
 			.ulLastVBlank = GetLastVBlank(),
 			.ulInterval = ulRefreshInterval,
@@ -226,6 +226,8 @@ namespace gamescope
 			.bVRR = bVRR,
 			.bRateOverride = GetBackend()->SupportsIndependentRefresh() && nNestedRefresh != 0,
 		}, m_LastVBlankSchedule );
+		next.uRefreshRateMilliHz = nRefreshRate;
+		return next;
 	}
 
 	std::optional<VBlankTime> CVBlankTimer::ProcessVBlank()
