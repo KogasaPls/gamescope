@@ -58,6 +58,13 @@ struct wlserver_vk_swapchain_feedback
 };
 
 
+// Names a client surface past its lifetime: pSurface becomes nullptr when the
+// surface is destroyed. Read it under wlserver_lock.
+struct wlserver_surface_ref
+{
+	struct wlr_surface *pSurface = nullptr;
+};
+
 struct wlserver_wl_surface_info
 {
 	wlserver_x11_surface_info *x11_surface = nullptr;
@@ -81,6 +88,8 @@ struct wlserver_wl_surface_info
 
 	uint64_t last_refresh_cycle = 0;
 	uint64_t last_refresh_interval = 0;
+
+	std::shared_ptr<wlserver_surface_ref> pRef;
 };
 
 wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);

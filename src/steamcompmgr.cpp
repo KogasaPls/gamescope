@@ -2861,6 +2861,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 		return;
 
 	layer->tex = pTex;
+	layer->surface = wlserver_surface_get_ref( surface );
 	layer->filter = parentLayer->filter;
 
 	if ( pTex->isYcbcr() )
@@ -3038,6 +3039,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 			wlserver_lock();
 			if ( rootSurface == w->main_surface() || rootSurface == w->override_surface() )
 			{
+				layer->surface = wlserver_surface_get_ref( rootSurface );
 				static bool s_bWarnedAboutBelowSubsurfaces = false;
 				if ( !s_bWarnedAboutBelowSubsurfaces && !wl_list_empty( &rootSurface->current.subsurfaces_below ) )
 				{
