@@ -4,6 +4,11 @@
 #include "WaylandServerLegacy.h"
 #include "../Timeline.h"
 
+#include "wlr_begin.hpp"
+#include <wlr/render/dmabuf.h>
+#include <wlr/types/wlr_buffer.h>
+#include "wlr_end.hpp"
+
 #include "linux-drm-syncobj-v1-protocol.h"
 
 namespace gamescope::WaylandServer
@@ -50,28 +55,41 @@ namespace gamescope::WaylandServer
 			Detach();
 		}
 
-		bool HasExplicitSync() const
+		// Capture at wl_surface.commit, before wlroots caches a synchronized
+		// child. The parent may apply it after this protocol object is gone.
+		void CommitPending()
 		{
-			return m_pAcquireTimeline || m_pReleaseTimeline;
-		}
-
-		std::shared_ptr<CAcquireTimelinePoint> ExtractAcquireTimelinePoint() const
-		{
-			if ( !m_pAcquireTimeline )
-				return nullptr;
-
-			return std::make_shared<CAcquireTimelinePoint>( m_pAcquireTimeline, m_ulAcquirePoint );
-		}
-
-		std::shared_ptr<CReleaseTimelinePoint> ExtractReleaseTimelinePoint()
-		{
-			// Commits with no new buffer share the last point because destroying a copy would signal it.
-			if ( !m_pReleaseTimeline )
-				return m_pLastReleasePoint.lock();
-
-			auto pReleasePoint = std::make_shared<CReleaseTimelinePoint>( std::move( m_pReleaseTimeline ), m_ulReleasePoint );
-			m_pLastReleasePoint = pReleasePoint;
-			return pReleasePoint;
+			auto *surface = m_pWlSurfaceInfo->wlr;
+			auto &pending = surface->pending;
+			if ( !( pending.committed & WLR_SURFACE_STATE_BUFFER ) || !pending.buffer )
+			{
+				if ( m_pAcquireTimeline || m_pReleaseTimeline )
+					wlr_surface_reject_pending( surface, m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER, "Sync points without a buffer" );
+				return;
+			}
+			if ( !m_pAcquireTimeline || !m_pReleaseTimeline )
+			{
+				wlr_surface_reject_pending( surface, m_resource, !m_pAcquireTimeline ?
+					WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT : WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_RELEASE_POINT,
+					"Buffer requires acquire and release points" );
+				return;
+			}
+			if ( m_pAcquireTimeline == m_pReleaseTimeline && m_ulAcquirePoint >= m_ulReleasePoint )
+			{
+				wlr_surface_reject_pending( surface, m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_CONFLICTING_POINTS, "Conflicting sync points" );
+				return;
+			}
+			// Importing a data-pointer buffer copies its contents before the acquire wait.
+			wlr_dmabuf_attributes attrs{};
+			if ( !wlr_buffer_get_dmabuf( pending.buffer, &attrs ) )
+			{
+				wlr_surface_reject_pending( surface, m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_UNSUPPORTED_BUFFER, "Explicit synchronization requires a DMA-BUF" );
+				return;
+			}
+			m_pWlSurfaceInfo->pendingSync = new wlserver_buffer_sync{
+				std::make_shared<CAcquireTimelinePoint>( std::move( m_pAcquireTimeline ), m_ulAcquirePoint ),
+				std::make_shared<CReleaseTimelinePoint>( std::move( m_pReleaseTimeline ), m_ulReleasePoint ),
+			};
 		}
 
 		void Detach()
@@ -89,9 +107,9 @@ namespace gamescope::WaylandServer
 
 		void SetAcquirePoint( wl_resource *pWlTimeline, uint32_t uPointHi, uint32_t uPointLo )
 		{
-			if ( !pWlTimeline )
+			if ( !m_pWlSurfaceInfo )
 			{
-				m_pAcquireTimeline = nullptr;
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE, "The wl_surface was destroyed" );
 				return;
 			}
 
@@ -102,9 +120,9 @@ namespace gamescope::WaylandServer
 
 		void SetReleasePoint( wl_resource *pWlTimeline, uint32_t uPointHi, uint32_t uPointLo )
 		{
-			if ( !pWlTimeline )
+			if ( !m_pWlSurfaceInfo )
 			{
-				m_pReleaseTimeline = nullptr;
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE, "The wl_surface was destroyed" );
 				return;
 			}
 
@@ -121,7 +139,6 @@ namespace gamescope::WaylandServer
 
 		std::shared_ptr<CTimeline> m_pReleaseTimeline;
 		uint64_t m_ulReleasePoint = 0;
-		std::weak_ptr<CReleaseTimelinePoint> m_pLastReleasePoint;
 	};
 
 	const struct wp_linux_drm_syncobj_surface_v1_interface CLinuxDrmSyncobjSurface::Implementation =
@@ -155,6 +172,29 @@ namespace gamescope::WaylandServer
 				return;
 			}
 
+			if ( !pWlSurfaceInfo->syncState.surface )
+			{
+				static const wlr_surface_synced_impl impl = {
+					.state_size = sizeof( wlserver_buffer_sync * ),
+					.finish_state = []( void *state ) { delete *static_cast<wlserver_buffer_sync **>( state ); },
+					.move_state = []( void *dst, void *src ) {
+						auto &to = *static_cast<wlserver_buffer_sync **>( dst );
+						delete to;
+						to = std::exchange( *static_cast<wlserver_buffer_sync **>( src ), nullptr );
+					},
+				};
+				if ( !wlr_surface_synced_init( &pWlSurfaceInfo->syncState, pWlrSurface, &impl, &pWlSurfaceInfo->pendingSync, &pWlSurfaceInfo->appliedSync ) )
+				{
+					wl_resource_post_no_memory( m_resource );
+					return;
+				}
+				pWlSurfaceInfo->syncCommit.notify = []( wl_listener *listener, void * ) {
+					wlserver_wl_surface_info *info = wl_container_of( listener, info, syncCommit );
+					if ( info->pSyncobjSurface )
+						info->pSyncobjSurface->CommitPending();
+				};
+				wl_signal_add( &pWlrSurface->events.client_commit, &pWlSurfaceInfo->syncCommit );
+			}
 			pWlSurfaceInfo->pSyncobjSurface = WaylandResource::Create<CLinuxDrmSyncobjSurface>( GetClient(), m_version, uId, pWlSurfaceInfo );
 		}
 
