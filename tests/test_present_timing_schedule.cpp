@@ -21,6 +21,13 @@ TEST_CASE( "Only nearest-cycle targets may present early", "[present_timing_sche
 	REQUIRE( PresentTargetThreshold( 0, k_uPresentTimingNearest, 16'666'667 ) == 0 );
 }
 
+TEST_CASE( "The vblank scheduler receives only monotonic timestamps", "[present_timing_schedule]" )
+{
+	CHECK( MonotonicFeedbackTime( CLOCK_MONOTONIC, 900, 1'000 ) == 900 );
+	CHECK( MonotonicFeedbackTime( CLOCK_REALTIME, 1'700'000'000'000'000'000, 1'000 ) == 1'000 );
+	CHECK( MonotonicFeedbackTime( -1, 900, 1'000 ) == 1'000 );
+}
+
 TEST_CASE( "Relative targets count refreshes across re-anchored vblanks", "[present_timing_schedule]" )
 {
 	constexpr uint64_t anchor = 1'000'000'000, cycle = 16'666'667;
