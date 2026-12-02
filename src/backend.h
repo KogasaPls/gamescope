@@ -283,6 +283,11 @@ namespace gamescope
         virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
         virtual bool ShouldPaintCursor() { return false; }
+
+        // Whether --force-grab-cursor holds relative mouse mode for good. A
+        // backend that confines the host cursor instead still takes per-frame
+        // relative mode and draws the cursor on the host.
+        virtual bool ForcedGrabIsRelative() { return true; }
     };
 
     class IBackendFb : public IRcObject

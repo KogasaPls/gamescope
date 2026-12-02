@@ -620,6 +620,7 @@ namespace gamescope
 
         virtual void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info ) override;
         virtual bool ShouldPaintCursor() override;
+        virtual bool ForcedGrabIsRelative() override { return false; }
         virtual void SetRelativeMouseMode( bool bRelative ) override;
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
@@ -956,9 +957,9 @@ namespace gamescope
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void CommitCursorSurface();
         void DestroyCursorSurface();
-        void SetRelativeMouseMode( wl_surface *pSurface, bool bRelative );
-        void UpdateRelativeMouseMode();
-        void DestroyRelativeMouseMode();
+        void ConstrainPointer( wl_surface *pSurface, bool bRelative );
+        void UpdatePointerConstraint();
+        void DestroyPointerConstraint();
         void UpdateCursor();
 
         uint32_t GetGlobalFractionalScale() const { return m_uGlobalFractionalScale; }
@@ -1041,10 +1042,11 @@ namespace gamescope
                     nudge_steamcompmgr();
             }
 
-            if ( pSurface && ( pSurface == m_pRequestedRelativeSurface || pSurface == m_pLockedSurface ) )
+            if ( pSurface && ( pSurface == m_pRequestedConstraintSurface || pSurface == m_pConstrainedSurface ) )
             {
-                m_pRequestedRelativeSurface = nullptr;
-                DestroyRelativeMouseMode();
+                m_pRequestedConstraintSurface = nullptr;
+                m_bRequestedLock = false;
+                DestroyPointerConstraint();
                 m_InputThread.SetRelativePointer( false );
             }
         }
@@ -1169,10 +1171,15 @@ namespace gamescope
         wl_keyboard *m_pKeyboard = nullptr;
         wl_pointer *m_pPointer = nullptr;
         wl_touch *m_pTouch = nullptr;
+        // A lock serves relative mouse mode. Under --force-grab-cursor a
+        // confinement keeps the host cursor in the window the rest of the time,
+        // so the host draws the cursor.
+        wl_surface *m_pRequestedConstraintSurface = nullptr;
+        bool m_bRequestedLock = false;
+        wl_surface *m_pConstrainedSurface = nullptr;
         zwp_locked_pointer_v1 *m_pLockedPointer = nullptr;
 		bool m_bPointerLocked = false;
-        wl_surface *m_pLockedSurface = nullptr;
-        wl_surface *m_pRequestedRelativeSurface = nullptr;
+        zwp_confined_pointer_v1 *m_pConfinedPointer = nullptr;
         zwp_relative_pointer_v1 *m_pRelativePointer = nullptr;
 
         bool m_bCanUseModifiers = false;
@@ -1383,7 +1390,7 @@ namespace gamescope
         m_pBackend->HackUpdatePatchedEdid();
 
         if ( g_bForceRelativeMouse )
-            this->SetRelativeMouseMode( true );
+            m_pBackend->ConstrainPointer( GetToplevelSurface(), false );
 
         return true;
     }
@@ -1724,7 +1731,7 @@ namespace gamescope
     void CWaylandConnector::SetRelativeMouseMode( bool bRelative )
     {
         // TODO: Do more tracking across multiple connectors, and activity here if we ever want to use this.
-        m_pBackend->SetRelativeMouseMode( GetToplevelSurface(), bRelative );
+        m_pBackend->ConstrainPointer( GetToplevelSurface(), bRelative );
     }
     void CWaylandConnector::SetVisible( bool bVisible )
     {
@@ -3220,19 +3227,16 @@ namespace gamescope
             wl_surface_destroy( m_pCursorSurface );
         m_pCursorSurface = nullptr;
     }
-    void CWaylandBackend::SetRelativeMouseMode( wl_surface *pSurface, bool bRelative )
+    void CWaylandBackend::ConstrainPointer( wl_surface *pSurface, bool bRelative )
     {
-        m_pRequestedRelativeSurface = bRelative ? pSurface : nullptr;
-        UpdateRelativeMouseMode();
+        m_bRequestedLock = bRelative;
+        m_pRequestedConstraintSurface = ( bRelative || g_bForceRelativeMouse ) ? pSurface : nullptr;
+        UpdatePointerConstraint();
         m_InputThread.SetRelativePointer( bRelative );
     }
 
-    void CWaylandBackend::DestroyRelativeMouseMode()
+    void CWaylandBackend::DestroyPointerConstraint()
     {
-        const bool bHadRelativeMode = m_pLockedPointer || m_pRelativePointer;
-        if ( !bHadRelativeMode )
-            return;
-
         if ( m_pLockedPointer )
         {
             zwp_locked_pointer_v1_destroy( m_pLockedPointer );
@@ -3241,35 +3245,48 @@ namespace gamescope
 
         m_bPointerLocked = false;
 
+        if ( m_pConfinedPointer )
+        {
+            zwp_confined_pointer_v1_destroy( m_pConfinedPointer );
+            m_pConfinedPointer = nullptr;
+        }
+
         if ( m_pRelativePointer )
         {
             zwp_relative_pointer_v1_destroy( m_pRelativePointer );
             m_pRelativePointer = nullptr;
         }
 
-        m_pLockedSurface = nullptr;
+        m_pConstrainedSurface = nullptr;
     }
 
-    void CWaylandBackend::UpdateRelativeMouseMode()
+    void CWaylandBackend::UpdatePointerConstraint()
     {
-        const bool bRelative = m_pRequestedRelativeSurface && m_pPointer;
+        wl_surface *pSurface = m_pPointer ? m_pRequestedConstraintSurface : nullptr;
+        const bool bLock = pSurface && m_bRequestedLock;
+        const bool bConfine = pSurface && !m_bRequestedLock;
 
-        if ( !!bRelative != !!m_pLockedPointer || ( m_pRequestedRelativeSurface != m_pLockedSurface && bRelative ) )
+        if ( pSurface == m_pConstrainedSurface && bLock == !!m_pLockedPointer && bConfine == !!m_pConfinedPointer )
+            return;
+
+        // A surface takes one constraint per seat, so the old one goes first.
+        DestroyPointerConstraint();
+
+        if ( bLock )
         {
-            DestroyRelativeMouseMode();
+            m_pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( m_pPointerConstraints, pSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
+            zwp_locked_pointer_v1_add_listener( m_pLockedPointer, &s_LockedPointerListener, this );
 
-			if ( bRelative )
-			{
-				m_pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( m_pPointerConstraints, m_pRequestedRelativeSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
-				zwp_locked_pointer_v1_add_listener( m_pLockedPointer, &s_LockedPointerListener, this );
-
-				m_pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, m_pPointer );
-
-				m_pLockedSurface = m_pRequestedRelativeSurface;
-			}
-
-            UpdateCursor();
+            m_pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, m_pPointer );
         }
+        else if ( bConfine )
+        {
+            m_pConfinedPointer = zwp_pointer_constraints_v1_confine_pointer( m_pPointerConstraints, pSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
+        }
+
+        m_pConstrainedSurface = pSurface;
+
+        UpdateCursor();
     }
 
     void CWaylandBackend::UpdateCursor()
@@ -3494,7 +3511,7 @@ namespace gamescope
             if ( m_pPointer )
             {
                 m_pCursorPlane = nullptr;
-                DestroyRelativeMouseMode();
+                DestroyPointerConstraint();
                 wl_pointer_release( m_pPointer );
                 m_pPointer = nullptr;
                 m_uPointerEnterSerial = 0;
@@ -3503,7 +3520,7 @@ namespace gamescope
             {
                 m_pPointer = wl_seat_get_pointer( m_pSeat );
                 wl_pointer_add_listener( m_pPointer, &s_PointerListener, this );
-                UpdateRelativeMouseMode();
+                UpdatePointerConstraint();
             }
         }
 
