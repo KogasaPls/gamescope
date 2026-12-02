@@ -1,8 +1,5 @@
-> **This is a fork.** It carries a patch stack on upstream gamescope, mostly
-> for running gamescope nested under a wlroots compositor such as sway. The
-> patched source is the `patched/full-stack` branch. [PATCHES.md](PATCHES.md)
-> describes each patch, why it exists, its runtime switches, and where it
-> came from.
+> This fork carries Gamescope patches, mostly for the nested Wayland backend.
+> [Read the patch guide](https://github.com/KogasaPls/patch-collection/blob/main/projects/gamescope.md) or [browse the full stack](https://github.com/KogasaPls/gamescope/tree/patched/full-stack).
 
 ## gamescope: the micro-compositor formerly known as steamcompmgr
 
