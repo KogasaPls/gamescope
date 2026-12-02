@@ -282,7 +282,11 @@ namespace gamescope
         // Withdraw only a selection this backend published for a nested owner.
         virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
-        virtual bool ShouldPaintCursor() { return false; }
+        virtual bool ShouldPaintCursor( bool bForceRelative ) { return bForceRelative; }
+
+        // The nested pointer moved, or the mapping from it to the host changed.
+        // May be called from any thread.
+        virtual void CursorMoved() {}
     };
 
     class IBackendFb : public IRcObject
