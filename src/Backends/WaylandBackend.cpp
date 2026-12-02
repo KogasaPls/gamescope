@@ -43,6 +43,7 @@
 #include <color-management-v1-client-protocol.h>
 #include <pointer-constraints-unstable-v1-client-protocol.h>
 #include <relative-pointer-unstable-v1-client-protocol.h>
+#include <pointer-warp-v1-client-protocol.h>
 #include <primary-selection-unstable-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
 #include <tearing-control-v1-client-protocol.h>
@@ -620,6 +621,8 @@ namespace gamescope
 
         virtual void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info ) override;
         virtual bool ShouldPaintCursor() override;
+        virtual bool ShowsCursorInRelativeMode() override;
+        virtual void CursorMoved() override;
         virtual void SetRelativeMouseMode( bool bRelative ) override;
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
@@ -721,6 +724,11 @@ namespace gamescope
         std::shared_ptr<T> QueueLaunder( T* pObject );
 
         void SetRelativePointer( bool bRelative );
+        // Final once Init returns, before other threads start.
+        bool CanWarpPointer() const { return m_pPointerWarp != nullptr; }
+        void SyncHostCursor();
+        // The next sync sends the position even if the host was last sent the same one.
+        void ResyncHostCursor();
         // The input thread holds this shared across every dispatch of its queue,
         // and connector teardown takes it exclusively, so a handler sees either a
         // live proxy or one libwayland has already nulled.
@@ -743,6 +751,7 @@ namespace gamescope
         void ReleaseXTestKeys();
         void PublishKeyboardModifiers();
         void UpdateRelativePointer();
+        void WarpHostCursor();
 
         CWaylandBackend *m_pBackend = nullptr;
 
@@ -767,6 +776,10 @@ namespace gamescope
         zwp_relative_pointer_manager_v1 *m_pRelativePointerManager = nullptr;
         std::atomic<bool> m_bRelativePointerRequested = { false };
         std::atomic<bool> m_bPendingRelativePointerUpdate = { false };
+        wp_pointer_warp_v1 *m_pPointerWarp = nullptr;
+        std::atomic<bool> m_bHostCursorStale = { false };
+        std::atomic<bool> m_bHostCursorResync = { false };
+        std::optional<std::pair<wl_fixed_t, wl_fixed_t>> m_oLastHostCursorWarp;
 
         uint32_t m_uFakeTimestamp = 0;
 
@@ -948,6 +961,10 @@ namespace gamescope
             nudge_steamcompmgr();
         }
         bool CompositesHostXTestCursor() const { return m_bHostXTestInputActive.load() && m_pKeyboardFocusSurface.load(); }
+
+        bool ShowsCursorWhileLocked( wl_surface *pSurface ) const { return m_bPointerLocked && m_InputThread.CanWarpPointer() && pSurface == m_pLockedSurface; }
+        void SyncHostCursor() { m_InputThread.SyncHostCursor(); }
+        void OnPointerLockChanged();
 
         bool SupportsColorManagement() const;
         bool SupportsWindowsBT2100() const;
@@ -1171,8 +1188,8 @@ namespace gamescope
         wl_pointer *m_pPointer = nullptr;
         wl_touch *m_pTouch = nullptr;
         zwp_locked_pointer_v1 *m_pLockedPointer = nullptr;
-		bool m_bPointerLocked = false;
-        wl_surface *m_pLockedSurface = nullptr;
+		std::atomic<bool> m_bPointerLocked = { false };
+        std::atomic<wl_surface *> m_pLockedSurface = { nullptr };
         wl_surface *m_pRequestedRelativeSurface = nullptr;
         zwp_relative_pointer_v1 *m_pRelativePointer = nullptr;
 
@@ -1719,6 +1736,14 @@ namespace gamescope
         // Host pointer coordinates do not move when the XTEST bridge moves
         // the nested pointer. Render its cursor at the nested coordinates.
         return m_pBackend->CompositesHostXTestCursor();
+    }
+    bool CWaylandConnector::ShowsCursorInRelativeMode()
+    {
+        return m_pBackend->ShowsCursorWhileLocked( GetToplevelSurface() );
+    }
+    void CWaylandConnector::CursorMoved()
+    {
+        m_pBackend->SyncHostCursor();
     }
     void CWaylandConnector::SetRelativeMouseMode( bool bRelative )
     {
@@ -3212,7 +3237,8 @@ namespace gamescope
             m_pLockedPointer = nullptr;
         }
 
-        m_bPointerLocked = false;
+        if ( m_bPointerLocked.exchange( false ) )
+            OnPointerLockChanged();
 
         if ( m_pRelativePointer )
         {
@@ -3252,7 +3278,7 @@ namespace gamescope
             return;
 
         bool bUseHostCursor = !m_pKeyboardFocusSurface.load();
-        bool bShowCursor = !m_bPointerLocked && !CompositesHostXTestCursor();
+        bool bShowCursor = ( !m_bPointerLocked || m_InputThread.CanWarpPointer() ) && !CompositesHostXTestCursor();
 
         if ( cv_wayland_mouse_warp_without_keyboard_focus )
             bUseHostCursor &= m_bPointerLocked;
@@ -3546,12 +3572,25 @@ namespace gamescope
 	{
 		m_bPointerLocked = true;
 		UpdateCursor();
+		OnPointerLockChanged();
 	}
 	void CWaylandBackend::Wayland_LockedPointer_Unlocked( zwp_locked_pointer_v1 *pLockedPointer )
 	{
 		m_bPointerLocked = false;
 		UpdateCursor();
+		OnPointerLockChanged();
 	}
+    // While the host shows the cursor under the lock, ShouldDrawCursor()
+    // depends on the lock, so gamescope adds or removes its own.
+    void CWaylandBackend::OnPointerLockChanged()
+    {
+        if ( !m_InputThread.CanWarpPointer() )
+            return;
+
+        if ( m_bPointerLocked )
+            m_InputThread.ResyncHostCursor();
+        force_repaint();
+    }
 
     // WP Color Manager
 
@@ -3873,6 +3912,9 @@ namespace gamescope
                     if (m_pHostXTestInput)
                         nPollTimeoutMs = bMore ? 0 : m_pHostXTestInput->CaptureRetryDelayMs();
                 }
+
+                if ( m_bHostCursorStale.exchange( false ) )
+                    WarpHostCursor();
             }
 
             if ( ( nRet = wl_display_prepare_read_queue( m_pBackend->GetDisplay(), m_pQueue ) ) < 0 )
@@ -3978,6 +4020,59 @@ namespace gamescope
             if ( m_pRelativePointer )
                 zwp_relative_pointer_v1_add_listener( m_pRelativePointer.get(), &s_RelativePointerListener, this );
         }
+    }
+
+    void CWaylandInputThread::SyncHostCursor()
+    {
+        if ( !CanWarpPointer() )
+            return;
+
+        m_bHostCursorStale = true;
+        // The input loop checks the flag after every dispatch.
+        if ( std::this_thread::get_id() != m_Thread.get_id() )
+            m_Waiter.Nudge();
+    }
+
+    void CWaylandInputThread::ResyncHostCursor()
+    {
+        m_bHostCursorResync = true;
+        SyncHostCursor();
+    }
+
+    void CWaylandInputThread::WarpHostCursor()
+    {
+        if ( m_bHostCursorResync.exchange( false ) )
+            m_oLastHostCursorWarp.reset();
+
+        wl_surface *pSurface = m_pCurrentCursorSurface.load();
+        if ( !m_pPointerWarp || !m_pPointer || !m_bMouseEntered || !pSurface || !m_pBackend->ShowsCursorWhileLocked( pSurface ) )
+            return;
+
+        CWaylandPlane *pPlane = (CWaylandPlane *)wl_surface_get_user_data( pSurface );
+        if ( !pPlane )
+            return;
+
+        auto oState = pPlane->GetCurrentState();
+        if ( !oState )
+            return;
+
+        wlserver_lock();
+        const std::optional<std::pair<double, double>> oPosition = wlserver_cursor_output_position();
+        wlserver_unlock();
+        if ( !oPosition )
+            return;
+
+        const std::pair<wl_fixed_t, wl_fixed_t> warp
+        {
+            wl_fixed_from_double( app_viewport::OutputCoordinateToSurface( oPosition->first, oState->uFractionalScale, oState->nOutputX ) ),
+            wl_fixed_from_double( app_viewport::OutputCoordinateToSurface( oPosition->second, oState->uFractionalScale, oState->nOutputY ) ),
+        };
+        if ( warp == m_oLastHostCursorWarp )
+            return;
+
+        wp_pointer_warp_v1_warp_pointer( m_pPointerWarp, pSurface, m_pPointer, warp.first, warp.second, m_uPointerEnterSerial );
+        m_oLastHostCursorWarp = warp;
+        wl_display_flush( m_pBackend->GetDisplay() );
     }
 
     static bool IsHotkey( uint32_t uKey )
@@ -4131,6 +4226,10 @@ namespace gamescope
         {
             m_pRelativePointerManager = (zwp_relative_pointer_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_relative_pointer_manager_v1_interface, 1u );
         }
+        else if ( !strcmp( pInterface, wp_pointer_warp_v1_interface.name ) )
+        {
+            m_pPointerWarp = (wp_pointer_warp_v1 *)wl_registry_bind( pRegistry, uName, &wp_pointer_warp_v1_interface, 1u );
+        }
     }
 
     // Seat
@@ -4219,6 +4318,8 @@ namespace gamescope
 		m_pCurrentCursorSurface = pSurface;
 		m_bMouseEntered = true;
 		m_uPointerEnterSerial = uSerial;
+		m_oLastHostCursorWarp.reset();
+		SyncHostCursor();
 
 		Wayland_Pointer_Motion( pPointer, 0, fSurfaceX, fSurfaceY );
 	}
@@ -4251,7 +4352,12 @@ namespace gamescope
 			return;
 
         if ( m_pRelativePointer )
+        {
+            // The host moved the surface under its locked pointer.
+            if ( m_pBackend->ShowsCursorWhileLocked( pCursorSurface ) )
+                ResyncHostCursor();
             return;
+        }
 
         if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
         {

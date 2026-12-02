@@ -2118,16 +2118,9 @@ void MouseCursor::UpdatePosition()
 	wlserver_lock();
 	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 	m_bConstrained = !!pConstraint;
-	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
-	{
-		m_x = pConstraint->current.cursor_hint.x;
-		m_y = pConstraint->current.cursor_hint.y;
-	}
-	else
-	{
-		m_x = wlserver.mouse_surface_cursorx;
-		m_y = wlserver.mouse_surface_cursory;
-	}
+	auto [ x, y ] = wlserver_cursor_position();
+	m_x = x;
+	m_y = y;
 	wlserver_unlock();
 }
 
@@ -3066,6 +3059,20 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
 }
 
+// A host-drawn cursor follows the mapping of the frame the host shows. An overlay
+// with input focus overwrites the base window's mapping in every paint, so compare
+// once the frame is presented rather than at each update_touch_scaling.
+static void notify_presented_touch_scaling()
+{
+	static std::array<float, 4> s_LastNotified = { 1.0f, 1.0f, 0.0f, 0.0f };
+	const std::array<float, 4> current = { focusedWindowScaleX, focusedWindowScaleY, focusedWindowOffsetX, focusedWindowOffsetY };
+	if ( current == s_LastNotified )
+		return;
+
+	s_LastNotified = current;
+	wlserver_notify_nested_cursor_moved();
+}
+
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
 static void
 paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
@@ -3295,17 +3302,19 @@ bool ShouldDrawCursor()
 	if ( cv_cursor_composite == 0 )
 		return false;
 
-	if ( g_bForceRelativeMouse )
+	global_focus_t *pFocus = GetCurrentFocus();
+	gamescope::INestedHints *pNestedHints = pFocus ? pFocus->GetNestedHints() : nullptr;
+
+	if ( g_bForceRelativeMouse && !( pNestedHints && pNestedHints->ShowsCursorInRelativeMode() ) )
 		return true;
 
-	global_focus_t *pFocus = GetCurrentFocus();
 	if ( !pFocus )
 		return false;
 
-	if ( !pFocus->GetNestedHints() )
+	if ( !pNestedHints )
 		return true;
 
-	return pFocus->GetNestedHints()->ShouldPaintCursor();
+	return pNestedHints->ShouldPaintCursor();
 }
 
 static void ForwardVROverlayTargets()
@@ -3760,6 +3769,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		// pending; any other failure is the frame's end, as before.
 		return nPresentResult != -EAGAIN;
 	}
+
+	if ( pFocus == GetCurrentMouseFocus() )
+		notify_presented_touch_scaling();
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
