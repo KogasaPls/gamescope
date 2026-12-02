@@ -78,7 +78,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 	gamescope::PresentTiming present_timing;
 	uint64_t earliest_latch_time = 0;
 	uint64_t latch_time = 0;
-	uint64_t predicted_present_time = 0;
+	gamescope::PresentEstimate present_estimate;
 	uint64_t earliest_present_time = 0;
 	uint64_t present_time = 0;
 

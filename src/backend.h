@@ -381,6 +381,11 @@ namespace gamescope
 			return Algorithm::Contains( this->GetSupportedModifiers( uDrmFormat ), DRM_FORMAT_MOD_INVALID );
 		}
 
+        // An untimed host commit can be shown immediately. Zero means the host has
+        // supplied no fixed refresh interval for this connector. Other backends
+        // schedule presentation themselves and return no value.
+        virtual std::optional<uint32_t> GetUntimedHostRefreshCycle( IBackendConnector *pConnector ) const { return std::nullopt; }
+
         virtual IBackendConnector *GetCurrentConnector() = 0;
         virtual IBackendConnector *GetCurrentMouseConnector()
         {
