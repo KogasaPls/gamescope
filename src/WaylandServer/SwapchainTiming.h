@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../Utils/PresentTiming.h"
 #include "gamescope-swapchain-protocol.h"
 
 namespace gamescope
@@ -9,10 +10,8 @@ namespace gamescope
 	{
 		// Accessed only under wlserver_lock, including resource destruction.
 		wl_resource *resource = nullptr;
-		// Predicted scanout of this swapchain's last latched frame. steamcompmgr only.
-		uint64_t last_expected_present_time = 0;
-		// Vblank spacing of the grid that prediction sits on, zero under VRR. steamcompmgr only.
-		uint64_t last_expected_refresh_grid = 0;
+		// Predicted scanout and refresh grid of the last latched source. steamcompmgr only.
+		PresentTimingAnchor source_anchor;
 		const bool timing_events = false;
 
 		bool SendPresentTiming( uint64_t serial, uint64_t queueEnd, uint64_t dequeued, uint64_t pixelOut ) const
