@@ -52,6 +52,7 @@ struct ResListEntry_t {
 	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
 	pixman_box32_t damageExtents;
 	std::vector<pixman_box32_t> damage;
+	uint64_t guestFrameId = 0;
 };
 
 // A commit for a surface that is not a toplevel. These are composited as part
