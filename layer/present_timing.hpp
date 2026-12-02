@@ -46,6 +46,10 @@ namespace GamescopeWSILayer {
       return serial;
     }
 
+    void cancel(uint64_t serial) {
+      std::erase_if(m_entries, [serial](const Entry &entry) { return entry.serial == serial; });
+    }
+
     void complete(uint64_t serial, uint64_t queueEnd, uint64_t requestDequeued, uint64_t pixelOut) {
       auto entry = std::ranges::find(m_entries, serial, &Entry::serial);
       if (entry == m_entries.end() || entry->complete)
