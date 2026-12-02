@@ -2094,16 +2094,9 @@ void MouseCursor::UpdatePosition()
 	wlserver_lock();
 	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 	m_bConstrained = !!pConstraint;
-	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
-	{
-		m_x = pConstraint->current.cursor_hint.x;
-		m_y = pConstraint->current.cursor_hint.y;
-	}
-	else
-	{
-		m_x = wlserver.mouse_surface_cursorx;
-		m_y = wlserver.mouse_surface_cursory;
-	}
+	auto [ x, y ] = wlserver_cursor_position();
+	m_x = x;
+	m_y = y;
 	wlserver_unlock();
 }
 
@@ -3030,16 +3023,27 @@ static bool is_any_focus_fading_out()
 	return false;
 }
 
-// The laser reads these, so follow the pointer's connector.
-static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
+struct TouchMapping
 {
-	if ( !frameInfo->layers.count() )
+	vec2_t scale;
+	vec2_t offset;
+};
+
+static void publish_touch_mapping( const TouchMapping &mapping )
+{
+	// Only the compositor writes the mapping. A reader holds the Wayland
+	// lock and must see one complete, successfully presented transform.
+	if ( focusedWindowScaleX == mapping.scale.x && focusedWindowScaleY == mapping.scale.y &&
+	     focusedWindowOffsetX == mapping.offset.x && focusedWindowOffsetY == mapping.offset.y )
 		return;
 
-	focusedWindowScaleX = frameInfo->focusedWindowScale.x;
-	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
-	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
-	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+	wlserver_lock();
+	focusedWindowScaleX = mapping.scale.x;
+	focusedWindowScaleY = mapping.scale.y;
+	focusedWindowOffsetX = mapping.offset.x;
+	focusedWindowOffsetY = mapping.offset.y;
+	wlserver_unlock( false );
+	wlserver_notify_nested_cursor_moved();
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -3250,25 +3254,27 @@ static bool paint_pipewire( uint64_t ulFocusAppId, global_focus_t *pFocus, std::
 #endif
 
 gamescope::ConVar<int> cv_cursor_composite{ "cursor_composite", 1, "0 = Never composite a cursor. 1 = Composite cursor when not nested. 2 = Always composite a cursor manually" };
+std::optional<bool> CursorCompositionOverride()
+{
+	switch ( cv_cursor_composite.Get() )
+	{
+	case 0: return false;
+	case 2: return true;
+	default: return std::nullopt;
+	}
+}
+
 bool ShouldDrawCursor()
 {
-	if ( cv_cursor_composite == 2 )
-		return true;
-
-	if ( cv_cursor_composite == 0 )
-		return false;
-
-	if ( g_bForceRelativeMouse )
-		return true;
+	if ( auto forced = CursorCompositionOverride() )
+		return *forced;
 
 	global_focus_t *pFocus = GetCurrentFocus();
 	if ( !pFocus )
-		return false;
+		return g_bForceRelativeMouse;
 
-	if ( !pFocus->GetNestedHints() )
-		return true;
-
-	return pFocus->GetNestedHints()->ShouldPaintCursor();
+	gamescope::INestedHints *pNestedHints = pFocus->GetNestedHints();
+	return !pNestedHints || pNestedHints->ShouldPaintCursor( g_bForceRelativeMouse );
 }
 
 static void ForwardVROverlayTargets()
@@ -3371,6 +3377,12 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	}
 
 	struct FrameInfo_t frameInfo = {};
+	std::optional<TouchMapping> touchMapping;
+	auto remember_touch_mapping = [&]
+	{
+		if ( frameInfo.layers.count() )
+			touchMapping = TouchMapping{ frameInfo.focusedWindowScale, frameInfo.focusedWindowOffset };
+	};
 	frameInfo.applyOutputColorMgmt = g_ColorMgmt.pending.enabled;
 	frameInfo.outputEncodingEOTF = g_ColorMgmt.pending.outputEncodingEOTF;
 	frameInfo.allowVRR = cv_adaptive_sync;
@@ -3427,7 +3439,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					flags |= PaintWindowFlag::BasePlane;
 				paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags);
 				if ( pFocus == GetCurrentMouseFocus() )
-					update_touch_scaling( &frameInfo );
+					remember_touch_mapping();
 				
 				// paint UI unless it's fully hidden, which it communicates to us through opacity=0
 				// we paint it to extract scaling coefficients above, then remove the layer if one was added
@@ -3466,7 +3478,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					frameInfo.useSGSRLayer0 = eLayer0Filter == GamescopeUpscaleFilter::SGSR && needsScaling;
 				}
 				if ( pFocus == GetCurrentMouseFocus() )
-					update_touch_scaling( &frameInfo );
+					remember_touch_mapping();
 			}
 		}
 		else
@@ -3499,7 +3511,6 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 			PaintWindowFlag::NoFilter | PaintWindowFlag::ClampToOutput, 1.0f, fit);
 		// Don't update touch scaling for frameInfo. We don't ever make it our
 		// wlserver_mousefocus window.
-		//update_touch_scaling( &frameInfo );
 	}
 
 	// Decorations (eg. Xalia's highlight) paint like overrides, above them.
@@ -3529,7 +3540,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
 
 			if ( externalOverlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
-				update_touch_scaling( &frameInfo );
+				remember_touch_mapping();
 		}
 	}
 
@@ -3541,7 +3552,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 )  );
 
 			if ( overlay == pFocus->inputFocusWindow && pFocus == GetCurrentMouseFocus() )
-				update_touch_scaling( &frameInfo );
+				remember_touch_mapping();
 		}
 		else if ( !GetBackend()->UsesVulkanSwapchain() && GetBackend()->IsSessionBased() )
 		{
@@ -3723,6 +3734,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		// pending; any other failure is the frame's end, as before.
 		return nPresentResult != -EAGAIN;
 	}
+
+	if ( pConnector && touchMapping && pFocus == GetCurrentMouseFocus() )
+		publish_touch_mapping( *touchMapping );
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
@@ -8497,11 +8511,13 @@ steamcompmgr_exit(void)
 	shutdown_pipewire();
 #endif
 
-    gamescope::IBackend::Set( nullptr );
+	// Drain any cursor publication already in progress before the backend
+	// goes away. Client teardown can still apply saved cursor hints.
+	wlserver_lock();
+	wlserver_shutdown();
+	wlserver_unlock( false );
 
-    wlserver_lock();
-    wlserver_shutdown();
-    wlserver_unlock(false);
+	gamescope::IBackend::Set( nullptr );
 }
 
 [[noreturn]] static int
