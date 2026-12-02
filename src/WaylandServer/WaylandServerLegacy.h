@@ -90,6 +90,8 @@ struct wlserver_wl_surface_info
 
 	struct wlr_surface *wlr = nullptr;
 	struct wl_listener commit;
+	struct wl_listener frameLogCommit;
+	uint32_t frameLogSurface = 0;
 	struct wl_listener destroy;
 
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback = {};
