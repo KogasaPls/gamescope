@@ -13,6 +13,11 @@ inline double SurfaceCoordinateToOutput( double flLogical, uint32_t uFractionalS
     return ( flLogical * uFractionalScale / 120.0 + nOutputOrigin ) / uOutputExtent;
 }
 
+inline double OutputCoordinateToSurface( double flOutputPixel, uint32_t uFractionalScale, int32_t nOutputOrigin )
+{
+    return ( flOutputPixel - nOutputOrigin ) * 120.0 / uFractionalScale;
+}
+
 struct Rect
 {
 	int32_t nX = 0;
