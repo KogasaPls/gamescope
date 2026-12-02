@@ -5,6 +5,7 @@
 #include "xcb_helpers.hpp"
 #include "vulkan_operators.hpp"
 #include "present_timing.hpp"
+#include "gamescope_frame_generation.h"
 #include "gamescope-swapchain-client-protocol.h"
 #include "gamescope-limiter-client-protocol.h"
 #include "../src/color_helpers.h"
@@ -36,6 +37,15 @@
 #include "../src/messagey.h"
 
 using namespace std::literals;
+
+namespace vkroots {
+  template<> constexpr VkStructureType ResolveSType<GamescopeFrameGenerationSwapchainInfo>() {
+    return VkStructureType(GAMESCOPE_FRAME_GENERATION_SWAPCHAIN_INFO);
+  }
+  template<> constexpr VkStructureType ResolveSType<GamescopeGeneratedFrameInfo>() {
+    return VkStructureType(GAMESCOPE_GENERATED_FRAME_INFO);
+  }
+}
 
 namespace GamescopeWSILayer {
 
@@ -108,11 +118,26 @@ namespace GamescopeWSILayer {
     VkBaseOutStructure *parent = nullptr;
   };
 
-  // Copy the chain so routing one swapchain never rewrites the caller's arrays.
-  class PresentInfoSlice {
+  // Private metadata from lsfg-vk-layer/api.h. Preserve these output pointers for lower HUDs.
+  struct LSFGVKPresentInfo {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t presentIndexCount;
+    uint32_t *pPresentIndex;
+  };
+  struct LSFGVKPresentQuery {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t presentCount;
+    uint32_t *pPresents;
+    void *mangohudPresentQuery;
+  };
+
+  class PresentInfoChain {
   public:
-    PresentInfoSlice(const VkPresentInfoKHR &source, uint32_t index, VkResult *result)
-      : info(source) {
+    // Split a batch while retaining the matching array elements and frame boundary.
+    PresentInfoChain(const VkPresentInfoKHR &source, uint32_t index, VkResult *result)
+      : info(source), tail(&info.pNext) {
       info.swapchainCount = 1;
       info.pSwapchains += index;
       info.pImageIndices += index;
@@ -120,49 +145,101 @@ namespace GamescopeWSILayer {
       info.waitSemaphoreCount = 0;
       info.pWaitSemaphores = nullptr;
       info.pNext = nullptr;
-      tail = &info.pNext;
       for (auto *entry = static_cast<const VkBaseInStructure *>(source.pNext); entry; entry = entry->pNext) {
-        switch (entry->sType) {
-          case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
-            slice<VkPresentRegionsKHR>(entry, index, &VkPresentRegionsKHR::pRegions); break;
-          case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR:
-            slice<VkDeviceGroupPresentInfoKHR>(entry, index, &VkDeviceGroupPresentInfoKHR::pDeviceMasks); break;
-          case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
-            slice<VkPresentIdKHR>(entry, index, &VkPresentIdKHR::pPresentIds); break;
-          case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
-            slice<VkPresentId2KHR>(entry, index, &VkPresentId2KHR::pPresentIds); break;
-          case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
-            slice<VkPresentTimingsInfoEXT>(entry, index, &VkPresentTimingsInfoEXT::pTimingInfos); break;
-          case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE:
-            slice<VkPresentTimesInfoGOOGLE>(entry, index, &VkPresentTimesInfoGOOGLE::pTimes); break;
-          case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT:
-            slice<VkSwapchainPresentFenceInfoEXT>(entry, index, &VkSwapchainPresentFenceInfoEXT::pFences); break;
-          case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT:
-            slice<VkSwapchainPresentModeInfoEXT>(entry, index, &VkSwapchainPresentModeInfoEXT::pPresentModes); break;
-          case VK_STRUCTURE_TYPE_DISPLAY_PRESENT_INFO_KHR:
-            append<VkDisplayPresentInfoKHR>(entry); break;
-          case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT: {
-            auto &boundary = append<VkFrameBoundaryEXT>(entry);
-            if (index + 1 != source.swapchainCount)
-              boundary.flags &= ~VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
-            break;
-          }
-          default: complete = false; break;
-        }
+        if (!copy(entry, index, source.swapchainCount))
+          complete = false;
       }
     }
 
-    PresentInfoSlice(const PresentInfoSlice &) = delete;
-    PresentInfoSlice &operator=(const PresentInfoSlice &) = delete;
+    // Remove layer-owned nodes for the driver while preserving the whole batch.
+    // Only predecessors of the last removal need copies. All remaining structures,
+    // including unrecognized ones, can be passed through verbatim.
+    PresentInfoChain(const VkPresentInfoKHR &source, bool hooked)
+      : info(source), tail(&info.pNext) {
+      auto remove = [hooked](const VkBaseInStructure *entry) {
+        return uint32_t(entry->sType) == GAMESCOPE_GENERATED_FRAME_INFO ||
+          (hooked && (entry->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT ||
+                      entry->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT));
+      };
+      const auto *first = static_cast<const VkBaseInStructure *>(source.pNext);
+      const VkBaseInStructure *last = nullptr;
+      for (auto *entry = first; entry; entry = entry->pNext)
+        if (remove(entry))
+          last = entry;
+      if (!last)
+        return;
+      for (auto *entry = first; entry != last; entry = entry->pNext) {
+        if (!remove(entry) && !copy(entry, std::nullopt, source.swapchainCount)) {
+          complete = false;
+          return;
+        }
+      }
+      *tail = last->pNext;
+    }
+
+    PresentInfoChain(const PresentInfoChain &) = delete;
+    PresentInfoChain &operator=(const PresentInfoChain &) = delete;
 
     VkPresentInfoKHR info;
     bool complete = true;
 
   private:
+    bool copy(const VkBaseInStructure *entry, std::optional<uint32_t> index, uint32_t sourceCount) {
+      switch (uint32_t(entry->sType)) {
+        case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
+          copyArray<VkPresentRegionsKHR>(entry, index, &VkPresentRegionsKHR::pRegions); break;
+        case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR:
+          copyArray<VkDeviceGroupPresentInfoKHR>(entry, index, &VkDeviceGroupPresentInfoKHR::pDeviceMasks); break;
+        case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+          copyArray<VkPresentIdKHR>(entry, index, &VkPresentIdKHR::pPresentIds); break;
+        case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
+          copyArray<VkPresentId2KHR>(entry, index, &VkPresentId2KHR::pPresentIds); break;
+        case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
+          copyArray<VkPresentTimingsInfoEXT>(entry, index, &VkPresentTimingsInfoEXT::pTimingInfos); break;
+        case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE:
+          copyArray<VkPresentTimesInfoGOOGLE>(entry, index, &VkPresentTimesInfoGOOGLE::pTimes); break;
+        case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT:
+          copyArray<VkSwapchainPresentFenceInfoEXT>(entry, index, &VkSwapchainPresentFenceInfoEXT::pFences); break;
+        case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT:
+          copyArray<VkSwapchainPresentModeInfoEXT>(entry, index, &VkSwapchainPresentModeInfoEXT::pPresentModes); break;
+        case VK_STRUCTURE_TYPE_DISPLAY_PRESENT_INFO_KHR:
+          append<VkDisplayPresentInfoKHR>(entry); break;
+        case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT: {
+          auto &boundary = append<VkFrameBoundaryEXT>(entry);
+          if (index && *index + 1 != sourceCount)
+            boundary.flags &= ~VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
+          break;
+        }
+        case 0x4c530002: // LSFGVK_STRUCTURE_TYPE_PRESENT_QUERY
+          if (index) return false;
+          append<LSFGVKPresentQuery>(entry); break;
+        case 0x4c530003: // LSFGVK_STRUCTURE_TYPE_PRESENT_INFO
+          if (index) return false;
+          append<LSFGVKPresentInfo>(entry); break;
+#ifdef VK_ARM_tensors
+        case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_TENSORS_ARM:
+          if (index) return false;
+          append<VkFrameBoundaryTensorsARM>(entry); break;
+#endif
+#ifdef VK_NV_present_metering
+        case VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV:
+          if (index) return false;
+          append<VkSetPresentConfigNV>(entry); break;
+#endif
+#ifdef VK_USE_PLATFORM_GGP
+        case VK_STRUCTURE_TYPE_PRESENT_FRAME_TOKEN_GGP:
+          if (index) return false;
+          append<VkPresentFrameTokenGGP>(entry); break;
+#endif
+        default: return false;
+      }
+      return true;
+    }
+
     template<typename T>
     T &append(const VkBaseInStructure *entry) {
       auto &copy = std::get<T>(chain);
-      copy = *reinterpret_cast<const T *>(entry);
+      std::memcpy(&copy, entry, sizeof(copy));
       copy.pNext = nullptr;
       *tail = &copy;
       tail = &copy.pNext;
@@ -170,19 +247,29 @@ namespace GamescopeWSILayer {
     }
 
     template<typename T, typename Array>
-    void slice(const VkBaseInStructure *entry, uint32_t index, Array T::*array) {
+    void copyArray(const VkBaseInStructure *entry, std::optional<uint32_t> index, Array T::*array) {
       auto &copy = append<T>(entry);
-      if (copy.swapchainCount) {
+      if (index && copy.swapchainCount) {
         copy.swapchainCount = 1;
         if (copy.*array)
-          copy.*array += index;
+          copy.*array += *index;
       }
     }
 
     const void **tail;
     std::tuple<VkPresentRegionsKHR, VkDeviceGroupPresentInfoKHR, VkPresentIdKHR, VkPresentId2KHR,
       VkPresentTimingsInfoEXT, VkPresentTimesInfoGOOGLE, VkSwapchainPresentFenceInfoEXT,
-      VkSwapchainPresentModeInfoEXT, VkDisplayPresentInfoKHR, VkFrameBoundaryEXT> chain;
+      VkSwapchainPresentModeInfoEXT, VkDisplayPresentInfoKHR, VkFrameBoundaryEXT, LSFGVKPresentInfo, LSFGVKPresentQuery
+#ifdef VK_ARM_tensors
+      , VkFrameBoundaryTensorsARM
+#endif
+#ifdef VK_NV_present_metering
+      , VkSetPresentConfigNV
+#endif
+#ifdef VK_USE_PLATFORM_GGP
+      , VkPresentFrameTokenGGP
+#endif
+    > chain;
   };
 
   uint32_t clientAppId() {
@@ -738,6 +825,7 @@ namespace GamescopeWSILayer {
     bool isHdrColorspace = false;
     std::unique_ptr<std::atomic<bool>> retired = std::make_unique<std::atomic<bool>>(false);
     bool presentTimingEnabled = false;
+    bool sourceTimingEnabled = false;
     PresentTimingQueue timingQueue;
 
     std::unique_ptr<std::mutex> presentTimingMutex = std::make_unique<std::mutex>();
@@ -1553,6 +1641,16 @@ namespace GamescopeWSILayer {
       const VkSwapchainCreateInfoKHR*  pCreateInfo,
       const VkAllocationCallbacks*     pAllocator,
             VkSwapchainKHR*            pSwapchain) {
+      VkSwapchainCreateInfoKHR swapchainInfo = *pCreateInfo;
+      // The frame generator prepends its private handshake. Peel it from our local copy.
+      const auto *head = static_cast<const VkBaseInStructure *>(swapchainInfo.pNext);
+      VkBool32 *sourceTiming = nullptr;
+      if (head && head->sType == vkroots::ResolveSType<GamescopeFrameGenerationSwapchainInfo>()) {
+        sourceTiming = reinterpret_cast<const GamescopeFrameGenerationSwapchainInfo *>(head)->pSourceTimingSupported;
+        swapchainInfo.pNext = head->pNext;
+      }
+      if (sourceTiming)
+        *sourceTiming = VK_FALSE;
       auto gamescopeSurface = gamescopeSurfaces.find(pCreateInfo->surface);
 
       if (!gamescopeSurface) {
@@ -1568,7 +1666,7 @@ namespace GamescopeWSILayer {
             abort();
           s_warned = true;
         }
-        return pDispatch.CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+        return pDispatch.CreateSwapchainKHR(device, &swapchainInfo, pAllocator, pSwapchain);
       }
 
       // Only the colorspaces we expose in s_ExtraHDRSurfaceFormat2s count as
@@ -1577,7 +1675,6 @@ namespace GamescopeWSILayer {
                                   pCreateInfo->imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
       const bool canBypass = gamescopeSurface->canBypassXWayland(hdrColorspace);
 
-      VkSwapchainCreateInfoKHR swapchainInfo = *pCreateInfo;
       swapchainInfo.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
 
       if (pCreateInfo->oldSwapchain) {
@@ -1703,6 +1800,16 @@ namespace GamescopeWSILayer {
         ? gamescope_swapchain_factory_v2_create_swapchain_with_timing(factory, gamescopeSurface->surface)
         : gamescope_swapchain_factory_v2_create_swapchain(factory, gamescopeSurface->surface);
       wl_proxy_wrapper_destroy(factory);
+      if (!gamescopeSwapchainObject) {
+        wl_event_queue_destroy(eventQueue);
+        pDispatch.DestroySwapchainKHR(device, *pSwapchain, pAllocator);
+        *pSwapchain = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      const auto version = gamescope_swapchain_get_version(gamescopeSwapchainObject);
+      // Only the Xwayland bypass commits the buffer and timing on the same connection.
+      const bool sourceTimingEnabled = sourceTiming && version >= 3 && canBypass &&
+        !gamescopeSurface->isWayland() && !wl_display_get_error(gamescopeSurface->display);
 
       {
         auto gamescopeSwapchain = gamescopeSwapchains.create(*pSwapchain, GamescopeSwapchainData{
@@ -1718,8 +1825,8 @@ namespace GamescopeWSILayer {
           .extent              = pCreateInfo->imageExtent,
           .serverId            = serverId,
           .isHdrColorspace     = hdrColorspace,
-          .presentTimingEnabled = !!(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
-            gamescope_swapchain_factory_v2_get_version(gamescopeSurface->waylandObjects.gamescopeSwapchainFactory.get()) >= 2,
+          .presentTimingEnabled = !!(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) && version >= 2,
+          .sourceTimingEnabled = sourceTimingEnabled,
         });
         if (!gamescopeSwapchain) {
           gamescope_swapchain_destroy(gamescopeSwapchainObject);
@@ -1752,6 +1859,8 @@ namespace GamescopeWSILayer {
         uint32_t(pCreateInfo->clipped),
         gamescopeInstance->engineName.c_str());
 
+      if (sourceTimingEnabled)
+        *sourceTiming = VK_TRUE;
       return VK_SUCCESS;
     }
 
@@ -1864,7 +1973,7 @@ namespace GamescopeWSILayer {
 
     // An unsupported chain entry cannot be sliced, so such a batch keeps the whole-batch behavior.
     static bool CanSplit(const VkPresentInfoKHR &info) {
-      return info.swapchainCount > 1 && PresentInfoSlice(info, 0, nullptr).complete;
+      return info.swapchainCount > 1 && PresentInfoChain(info, 0, nullptr).complete;
     }
 
     static VkResult PresentSwapchains(const vkroots::VkQueueDispatch &dispatch, VkQueue queue,
@@ -1890,7 +1999,7 @@ namespace GamescopeWSILayer {
 
       VkResult result = VK_SUCCESS;
       for (uint32_t i = 0; i < info->swapchainCount; i++) {
-        PresentInfoSlice single(*info, i, &results[i]);
+        PresentInfoChain single(*info, i, &results[i]);
         VkResult current = gamescopeSwapchains.find(info->pSwapchains[i])
           ? QueuePresentKHR(dispatch, queue, &single.info)
           : dispatch.QueuePresentKHR(queue, &single.info);
@@ -1915,7 +2024,7 @@ namespace GamescopeWSILayer {
             VkQueue                    queue,
       const VkPresentInfoKHR*          pPresentInfo) {
       VkPresentInfoKHR presentInfo = *pPresentInfo;
-
+      const auto *generated = vkroots::FindInChain<GamescopeGeneratedFrameInfo>(&presentInfo);
       auto pPresentTimes = vkroots::FindInChain<const VkPresentTimesInfoGOOGLE>(&presentInfo);
       auto pPresentTimings = vkroots::FindInChain<const VkPresentTimingsInfoEXT>(&presentInfo);
       auto pPresentIds = vkroots::FindInChain<const VkPresentIdKHR>(&presentInfo);
@@ -1929,7 +2038,7 @@ namespace GamescopeWSILayer {
             native = true;
         }
         if (layer && native)
-          return PresentSwapchains(pDispatch, queue, pPresentInfo);
+          return PresentSwapchains(pDispatch, queue, &presentInfo);
       }
       bool anyLayer = false;
       for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
@@ -1942,8 +2051,8 @@ namespace GamescopeWSILayer {
           (swapchain->isWayland || swapchain->isBypassingXWayland);
         if (lost || *swapchain->retired) {
           if (CanSplit(presentInfo))
-            return PresentSwapchains(pDispatch, queue, pPresentInfo);
-          return PresentWithoutImage(pDispatch, queue, pPresentInfo,
+            return PresentSwapchains(pDispatch, queue, &presentInfo);
+          return PresentWithoutImage(pDispatch, queue, &presentInfo,
             lost && swapchain->isWayland ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DATE_KHR);
         }
       }
@@ -1960,7 +2069,10 @@ namespace GamescopeWSILayer {
             abort();
           s_warned = true;
         }
-        return pDispatch.QueuePresentKHR(queue, pPresentInfo);
+        PresentInfoChain native(presentInfo, false);
+        if (!native.complete)
+          return PresentWithoutImage(pDispatch, queue, &presentInfo, VK_ERROR_UNKNOWN);
+        return pDispatch.QueuePresentKHR(queue, &native.info);
       }
 
       auto presentId = [&](uint32_t i) -> uint64_t {
@@ -1991,9 +2103,18 @@ namespace GamescopeWSILayer {
         }
         // Past the lock, as the split re-enters here for this swapchain.
         if (CanSplit(presentInfo))
-          return PresentSwapchains(pDispatch, queue, pPresentInfo);
-        return PresentWithoutImage(pDispatch, queue, pPresentInfo, VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
+          return PresentSwapchains(pDispatch, queue, &presentInfo);
+        return PresentWithoutImage(pDispatch, queue, &presentInfo, VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
       }
+
+      PresentInfoChain driverChain(presentInfo, true);
+      if (!driverChain.complete) {
+        // An unknown-size predecessor cannot be forwarded while unlinking a later node.
+        fprintf(stderr, "[Gamescope WSI] Cannot forward an opaque present structure before layer-owned timing or mode metadata.\n");
+        return PresentWithoutImage(pDispatch, queue, &presentInfo, VK_ERROR_UNKNOWN);
+      }
+      const auto *pPresentModeInfo = vkroots::FindInChain<VkSwapchainPresentModeInfoEXT>(&presentInfo);
+      presentInfo.pNext = driverChain.info.pNext;
 
       std::vector<uint64_t> timingSerials(presentInfo.swapchainCount, 0);
       std::vector<bool> timingArmed(presentInfo.swapchainCount, false);
@@ -2001,39 +2122,52 @@ namespace GamescopeWSILayer {
         auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
         if (!swapchain)
           continue;
-        if (auto *pTiming = timingRequest(i, swapchain)) {
-          const auto &timing = *pTiming;
-          const bool target = timing.targetTime || (timing.flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT);
-          const bool bypass = swapchain->isBypassingXWayland && !swapchain->isWayland;
-          std::lock_guard lock(*swapchain->presentTimingMutex);
-          uint64_t serial = 0;
-          // The one advertised domain is CLOCK_MONOTONIC, so the target stage and domain id are moot.
-          if (timing.presentStageQueries)
-            serial = timingSerials[i] = *swapchain->timingQueue.reserve(presentId(i), timing.targetTime, timing.presentStageQueries);
-          // Without bypass the target is ignored, losing bypass already reports OUT_OF_DATE.
-          if (!bypass) {
-            if (serial)
-              swapchain->timingQueue.complete(serial, 0, 0, 0);
-          } else if (serial || target) {
-            if (!serial)
-              serial = swapchain->timingQueue.nextSerial();
-            timingArmed[i] = true;
-            gamescope_swapchain_set_present_timing(swapchain->object, serial >> 32, uint32_t(serial),
-              timing.targetTime >> 32, uint32_t(timing.targetTime), timing.flags);
-          }
-        } else if (pPresentTimes && pPresentTimes->pTimes) {
-          assert(pPresentTimes->swapchainCount == presentInfo.swapchainCount);
-
+        const auto *timing = timingRequest(i, swapchain);
+        const auto *insert = presentInfo.swapchainCount == 1 && swapchain->sourceTimingEnabled ? generated : nullptr;
+        const auto *google = pPresentTimes && pPresentTimes->pTimes ? &pPresentTimes->pTimes[i] : nullptr;
+        if (!timing && !insert && !google)
+          continue;
 #if GAMESCOPE_WSI_DISPLAY_TIMING_DEBUG
-          fprintf(stderr, "[Gamescope WSI] QueuePresentKHR: presentID: %u - desiredPresentTime: %lu - now: %lu\n", pPresentTimes->pTimes[i].presentID, pPresentTimes->pTimes[i].desiredPresentTime, getTimeMonotonic());
+        if (google)
+          fprintf(stderr, "[Gamescope WSI] QueuePresentKHR: presentID: %u - desiredPresentTime: %lu - now: %lu\n",
+            google->presentID, google->desiredPresentTime, getTimeMonotonic());
 #endif
-          gamescope_swapchain_set_present_time(swapchain->object, pPresentTimes->pTimes[i].presentID,
-            pPresentTimes->pTimes[i].desiredPresentTime >> 32, uint32_t(pPresentTimes->pTimes[i].desiredPresentTime));
+        const bool bypass = swapchain->isBypassingXWayland && !swapchain->isWayland;
+        std::lock_guard lock(*swapchain->presentTimingMutex);
+        uint64_t serial = 0;
+        if (timing && timing->presentStageQueries)
+          serial = timingSerials[i] = *swapchain->timingQueue.reserve(presentId(i), timing->targetTime, timing->presentStageQueries);
+
+        // A query alone (e.g. from a HUD) owns its feedback slot, never the scanout target.
+        uint64_t target = insert ? insert->targetTime : timing ? timing->targetTime : 0;
+        const uint32_t timingFlags = insert ? insert->flags : timing ? timing->flags : 0;
+        uint32_t flags = target ? timingFlags & (GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_RELATIVE |
+                                                 GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_NEAREST_REFRESH_CYCLE) : 0;
+        if (insert)
+          flags |= GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_GENERATED;
+        else if (google && !target)
+          target = google->desiredPresentTime;
+
+        if (bypass && (insert || serial || (timing && timing->targetTime))) {
+          if (!serial)
+            serial = swapchain->timingQueue.nextSerial();
+          timingArmed[i] = true;
+          gamescope_swapchain_set_present_timing(swapchain->object, serial >> 32, uint32_t(serial),
+            target >> 32, uint32_t(target), flags);
+          if (google && gamescope_swapchain_get_version(swapchain->object) >= 3)
+            gamescope_swapchain_add_present_time_feedback(swapchain->object, google->presentID,
+              google->desiredPresentTime >> 32, uint32_t(google->desiredPresentTime));
+        } else {
+          if (serial)
+            swapchain->timingQueue.complete(serial, 0, 0, 0);
+          if (google) {
+            // The v2 timing constructor can clear an armed legacy request on failure too.
+            timingArmed[i] = gamescope_swapchain_get_version(swapchain->object) >= 2;
+            gamescope_swapchain_set_present_time(swapchain->object, google->presentID,
+              google->desiredPresentTime >> 32, uint32_t(google->desiredPresentTime));
+          }
         }
       }
-
-      // The driver's swapchains were created without the timing flag.
-      ChainRemoval<VkPresentTimingsInfoEXT> removeTiming(&presentInfo);
 
       // All VkSurfaceKHR's come from the same VkInstance, so we only need to check one surface.
       bool frameLimiterAware = [&]() {
@@ -2047,20 +2181,13 @@ namespace GamescopeWSILayer {
         return false;
       }();
 
-      // Grab the actual intended present modes.
-      std::optional<VkSwapchainPresentModeInfoEXT> oOriginalPresentModeInfo;
-      const auto *pPresentModeInfo = vkroots::FindInChain<VkSwapchainPresentModeInfoEXT>(&presentInfo);
-      if (pPresentModeInfo)
-        oOriginalPresentModeInfo = *pPresentModeInfo;
-
-      ChainRemoval<VkSwapchainPresentModeInfoEXT> removeModes(&presentInfo);
       std::vector<VkPresentModeKHR> driverModes;
       bool allLayer = true;
       for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
         auto swapchain = gamescopeSwapchains.find(presentInfo.pSwapchains[i]);
         allLayer &= swapchain != nullptr;
         driverModes.push_back(swapchain ? VK_PRESENT_MODE_MAILBOX_KHR :
-          (oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : VK_PRESENT_MODE_MAX_ENUM_KHR));
+          (pPresentModeInfo ? pPresentModeInfo->pPresentModes[i] : VK_PRESENT_MODE_MAX_ENUM_KHR));
       }
       VkSwapchainPresentModeInfoEXT driverModeInfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT,
@@ -2070,7 +2197,7 @@ namespace GamescopeWSILayer {
       };
       // Without an explicit mode for a non-layer swapchain, leave its creation
       // mode in effect. Layer swapchains were already created as MAILBOX.
-      if (allLayer || oOriginalPresentModeInfo)
+      if (allLayer || pPresentModeInfo)
         presentInfo.pNext = &driverModeInfo;
 
       // After the pump, so the state reflects events received this frame.
@@ -2091,7 +2218,7 @@ namespace GamescopeWSILayer {
             if (!gamescopeSwapchain->isWayland) {
               gamescope_swapchain_override_window_content(gamescopeSwapchain->object, gamescopeSwapchain->serverId, gamescopeSurface->window);
             }
-            VkPresentModeKHR presentMode = oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : gamescopeSwapchain->presentMode;
+            VkPresentModeKHR presentMode = pPresentModeInfo ? pPresentModeInfo->pPresentModes[i] : gamescopeSwapchain->presentMode;
             if (forceFifo && !frameLimiterAware)
               presentMode = VK_PRESENT_MODE_FIFO_KHR;
             gamescope_swapchain_set_present_mode(gamescopeSwapchain->object, uint32_t(presentMode));
@@ -2104,6 +2231,11 @@ namespace GamescopeWSILayer {
         presentInfo.pResults = driverResults.data();
       VkResult result = pDispatch.QueuePresentKHR(queue, &presentInfo);
       const bool driverFailed = result < VK_SUCCESS;
+      // OOM guarantees no enqueue, even if the driver did not fill pResults.
+      // Other aggregate failures can still include successful siblings.
+      const bool outOfMemory = result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (outOfMemory || (driverFailed && presentInfo.swapchainCount == 1))
+        std::fill_n(presentInfo.pResults, presentInfo.swapchainCount, result);
 
       for (uint32_t i = 0; i < presentInfo.swapchainCount; i++) {
         VkSwapchainKHR swapchain = presentInfo.pSwapchains[i];
@@ -2121,7 +2253,10 @@ namespace GamescopeWSILayer {
             gamescope_swapchain_set_present_timing(gamescopeSwapchain->object, 0, 0, 0, 0, 0);
           if (timingSerials[i] && presentInfo.pResults[i] < VK_SUCCESS) {
             std::lock_guard lock(*gamescopeSwapchain->presentTimingMutex);
-            gamescopeSwapchain->timingQueue.complete(timingSerials[i], 0, 0, 0);
+            if (outOfMemory)
+              gamescopeSwapchain->timingQueue.cancel(timingSerials[i]);
+            else
+              gamescopeSwapchain->timingQueue.complete(timingSerials[i], 0, 0, 0);
           }
           // If we are a frame limiter aware application like DXVK or VKD3D-Proton, we don't
           // transparently change their vkQueuePresent to just FIFO modes, we change what is
