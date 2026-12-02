@@ -3008,6 +3008,8 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		if ( !(flags & PaintWindowFlag::FadeTarget) )
 			pFocus->CachedPlanes[ HELD_COMMIT_FADE ] = basePlane;
 
+		if ( lastCommit->guestFrameId )
+			frameInfo->baseFrame = { lastCommit->guestFrameId, lastCommit->present_time, lastCommit->latch_time };
 		pFocus->ulBasePlaneCommitID = lastCommit->commitID;
 		pFocus->uBasePlaneAppID = lastCommit->appID;
 		pFocus->bBasePlaneIsFifo = lastCommit->IsPerfOverlayFIFO();
@@ -9329,7 +9331,10 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		oTextureSeqNo = MergeBlitsOverOverride( w, newCommit.get(), pBase.get(), reslistentry );
 	const bool bMerged = oTextureSeqNo.has_value();
 	if ( !bMerged )
+	{
 		newCommit->producerRelease = reslistentry.pReleasePoint;
+		newCommit->guestFrameId = reslistentry.guestFrameId;
+	}
 
 	int fence = -1;
 	global_focus_t *pCurrentFocus = GetCurrentFocus();

@@ -306,6 +306,13 @@ struct FrameInfo_t
 	// Content identical to the previous present, eg. an adaptive sync idle hold.
 	bool bRepeatFrame;
 	uint64_t ulTimedPaintWake = 0;
+	// Set for a newly painted base window with an identified guest attachment.
+	struct GuestFrameTiming
+	{
+		uint64_t id = 0;
+		uint64_t ready = 0;
+		uint64_t latch = 0;
+	} baseFrame;
 	bool applyOutputColorMgmt; // drm only
 	EOTF outputEncodingEOTF;
 
