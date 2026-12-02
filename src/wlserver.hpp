@@ -308,6 +308,10 @@ void wlserver_pointer_left();
 void wlserver_mousewheel( double x, double y, uint32_t time );
 bool wlserver_input_held();
 void wlserver_drag_anchor_move( struct wlr_surface *surface, int x, int y, int base_x, int base_y );
+std::pair<double, double> wlserver_cursor_position();
+std::optional<std::pair<double, double>> wlserver_cursor_output_position();
+// Forwards to INestedHints::CursorMoved of the pointer's connector. Takes no lock.
+void wlserver_notify_nested_cursor_moved();
 
 void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool bAlwaysWarpCursor = false, gamescope::IBackendConnector* connector = nullptr );
 void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamescope::IBackendConnector* connector = nullptr );
