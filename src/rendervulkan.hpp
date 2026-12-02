@@ -23,6 +23,7 @@
 #include "shaders/descriptor_set_constants.h"
 
 class CVulkanCmdBuffer;
+struct wlserver_surface_ref;
 
 // 1: Fade Plane (Fade outs between switching focus)
 // 2: Video Underlay (The actual video)
@@ -336,6 +337,11 @@ struct FrameInfo_t
 		std::shared_ptr<gamescope::BackendBlob> hdr_metadata_blob;
 
 		std::shared_ptr<gamescope::CAcquireTimelinePoint> acquirePoint;
+
+		// The client surface this layer's buffer came from: the root surface of
+		// a window painted with its surface tree, or one of its subsurfaces or
+		// popups.
+		std::shared_ptr<wlserver_surface_ref> surface;
 
 		GamescopeAppTextureColorspace colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
