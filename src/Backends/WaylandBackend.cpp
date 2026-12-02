@@ -561,8 +561,8 @@ namespace gamescope
         }
         std::optional<app_viewport::Rect> OnHostConfigure( bool bHostDictated, uint32_t uConfiguredWidth, uint32_t uConfiguredHeight );
 
-        bool HostCompositorIsCurrentlyVRR() const { return m_bHostCompositorIsCurrentlyVRR; }
-        void SetHostCompositorIsCurrentlyVRR( bool bActive ) { m_bHostCompositorIsCurrentlyVRR = bActive; }
+        bool HostCompositorIsCurrentlyVRR() const { return m_nHostRefreshCycle.load() == 0; }
+        uint32_t HostRefreshCycle() const { return uint32_t( std::max<int64_t>( m_nHostRefreshCycle.load(), 0 ) ); }
         bool CurrentDisplaySupportsVRR() const { return HostCompositorIsCurrentlyVRR(); }
         CWaylandBackend *GetBackend() const { return m_pBackend; }
         wl_surface *GetToplevelSurface() const { return m_Planes[0].GetSurface(); }
@@ -647,7 +647,9 @@ namespace gamescope
         bool m_bVisible = true;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
 
-        bool m_bHostCompositorIsCurrentlyVRR = false;
+        // Before first feedback the interval is unknown. A reported zero selects
+        // the existing VRR path. The vblank scheduler can read this concurrently.
+        std::atomic<int64_t> m_nHostRefreshCycle{ -1 };
 
         void UpdateVRRRefreshRate();
         uint32_t m_uContentPlane = 0;
@@ -920,6 +922,11 @@ namespace gamescope
         virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
+
+        std::optional<uint32_t> GetUntimedHostRefreshCycle( IBackendConnector *pConnector ) const override
+        {
+            return pConnector ? static_cast<CWaylandConnector *>( pConnector )->HostRefreshCycle() : 0;
+        }
 
         virtual IBackendConnector *GetCurrentConnector() override;
         virtual IBackendConnector *GetConnector( GamescopeScreenType eScreenType ) override;
@@ -1631,7 +1638,10 @@ namespace gamescope
         wl_display_flush( m_pBackend->GetDisplay() );
 
         GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
-        GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
+        // A fixed target timer can paint between vblanks. Its wait was not render work.
+        const uint64_t wake = pFrameInfo->ulTimedPaintWake;
+        const uint64_t elapsed = get_time_in_nanos() - ( wake ? wake : g_SteamCompMgrVBlankTime.ulWakeupTime );
+        GetVBlankTimer().UpdateLastDrawTime( elapsed, wake ? std::optional{ elapsed } : std::nullopt );
 
         m_pBackend->PollState();
 
@@ -1682,7 +1692,7 @@ namespace gamescope
     }
     bool CWaylandConnector::IsVRRActive() const
     {
-        return cv_adaptive_sync && m_bHostCompositorIsCurrentlyVRR;
+        return cv_adaptive_sync && HostCompositorIsCurrentlyVRR();
     }
     std::span<const BackendMode> CWaylandConnector::GetModes() const
     {
@@ -2452,6 +2462,7 @@ namespace gamescope
         uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
                           ( uint64_t( uTVNSec ) );
 
+        m_nHostRefreshCycle = uRefreshCycle;
         if ( uRefreshCycle )
         {
             int32_t nRefresh = RefreshCycleTomHz( uRefreshCycle );
@@ -2460,13 +2471,9 @@ namespace gamescope
                 xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nRefresh ) );
                 g_nOutputRefresh = nRefresh;
             }
-
-            SetHostCompositorIsCurrentlyVRR( false );
         }
         else
         {
-            SetHostCompositorIsCurrentlyVRR( true );
-
             UpdateVRRRefreshRate();
         }
 
