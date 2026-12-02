@@ -8,6 +8,7 @@ TEST_CASE( "Present targets retain their relative anchor", "[present_timing_sche
 	REQUIRE( ResolvePresentTarget( 20, k_uPresentTimingRelative, 0 ) == 0 );
 	REQUIRE( ResolvePresentTarget( 20, k_uPresentTimingRelative, 100 ) == 120 );
 	REQUIRE( ResolvePresentTarget( 20, 0, 100 ) == 20 );
+	REQUIRE( ResolvePresentTarget( 0, k_uPresentTimingRelative, 100 ) == 0 );
 	REQUIRE( ResolvePresentTarget( 20, k_uPresentTimingRelative, UINT64_MAX - 10 ) == UINT64_MAX );
 }
 
@@ -100,4 +101,38 @@ TEST_CASE( "A latch after the timer wakeup misses that vblank", "[present_timing
 	REQUIRE( PredictFixedLatchPresentTime( 101, 100, 96, 16, true ) == 116 );
 	REQUIRE( PredictFixedLatchPresentTime( 97, 100, 101, 16, false ) == 100 );
 	REQUIRE( PredictFixedLatchPresentTime( UINT64_MAX - 1, UINT64_MAX - 4, UINT64_MAX - 8, 16, false ) == UINT64_MAX );
+}
+
+TEST_CASE( "Interpolated presents use the previous source scanout", "[present_timing_schedule]" )
+{
+	constexpr uint64_t first = 1'000'000'000, grid = 8'333'333, interval = 25'000'000;
+	PresentTimingAnchor source;
+	source.Latch( 0, first, grid ); // Untimed application present.
+	const uint64_t insert = ResolvePresentTarget( interval / 2, k_uPresentTimingRelative, source.time );
+	CHECK_FALSE( PresentTargetReached( insert, first + grid, source.time, source.grid, grid, 120'000 ) );
+	CHECK( PresentTargetReached( insert, first + 2 * grid, source.time, source.grid, grid, 120'000 ) );
+	source.Latch( k_uPresentTimingGenerated, first + 2 * grid, grid );
+	const uint64_t original = ResolvePresentTarget( interval, k_uPresentTimingRelative, source.time );
+	CHECK( original == first + interval );
+	CHECK_FALSE( PresentTargetReached( original, first + 2 * grid, source.time, source.grid, grid, 120'000 ) );
+	CHECK( PresentTargetReached( original, first + 3 * grid, source.time, source.grid, grid, 120'000 ) );
+	CHECK_FALSE( PresentTargetReached( original + 1, first + 3 * grid, source.time, source.grid, grid, 120'000 ) );
+	// With a measured integer period of 8,333,333 ns the target really does need a fourth cycle.
+	CHECK_FALSE( PresentTargetReached( original, first + 3 * grid, source.time, source.grid, grid ) );
+	source.Latch( 0, first + 3 * grid, grid );
+	CHECK( source.time == first + 3 * grid );
+}
+
+TEST_CASE( "Late and untimed generated frames leave the VRR source target intact", "[present_timing_schedule]" )
+{
+	PresentTimingAnchor source;
+	source.Latch( 0, 100, 0 );
+	source.Latch( k_uPresentTimingRelative | k_uPresentTimingGenerated, 119, 0 ); // Intended 110.
+	source.Latch( k_uPresentTimingGenerated, 122, 0 );
+	const auto target = ResolvePresentTarget( 25, k_uPresentTimingRelative, source.time );
+	CHECK( target == 125 );
+	CHECK_FALSE( PresentTargetReached( target, 124, source.time, source.grid, 0 ) );
+	CHECK( PresentTargetReached( target, 125, source.time, source.grid, 0 ) );
+	source.Latch( 0, 128, 0 );
+	CHECK( ResolvePresentTarget( 25, k_uPresentTimingRelative, source.time ) == 153 );
 }
