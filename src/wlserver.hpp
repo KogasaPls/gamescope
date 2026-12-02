@@ -142,6 +142,7 @@ struct wlserver_t {
 
 		struct wlr_renderer *renderer;
 		struct wlr_compositor *compositor;
+		struct wlr_linux_dmabuf_v1 *linux_dmabuf = nullptr;
 		struct wlr_session *session;
 		struct wlr_seat *seat;
 
@@ -389,6 +390,18 @@ extern LogScope present_timing_log;
 void wlserver_present_timing_report( gamescope::PresentTiming &timing, uint64_t queue_end, uint64_t dequeued, uint64_t pixel_out, uint64_t earliest_present_time, uint64_t earliest_latch_time );
 void wlserver_present_timing_discard( gamescope::PresentTiming &timing );
 void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle, uint64_t refresh_interval );
+
+// Call on the Wayland command thread with a live surface.
+std::shared_ptr<wlserver_surface_ref> wlserver_surface_get_ref( struct wlr_surface *pSurface );
+
+namespace gamescope
+{
+	struct DmabufFeedbackTranche;
+}
+
+// On the command thread, offer the host's scanout tranche to the surface, or
+// restore default feedback when pScanout is null.
+void wlserver_forward_scanout_feedback( const std::shared_ptr<wlserver_surface_ref> &surface, const gamescope::DmabufFeedbackTranche *pScanout );
 
 void wlserver_app_presented( uint32_t app_id, uint64_t frametime_ns );
 
