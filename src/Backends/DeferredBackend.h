@@ -355,6 +355,14 @@ namespace gamescope
             return m_pChild->SupportsIndependentRefresh();
         }
 
+        std::optional<uint32_t> GetUntimedHostRefreshCycle( IBackendConnector *pConnector ) const override
+        {
+            std::shared_lock lock{ m_mutInit };
+            if ( m_bInittedChild )
+                return m_pChild->GetUntimedHostRefreshCycle( pConnector );
+            return std::nullopt;
+        }
+
         virtual TouchClickMode GetTouchClickMode() override
         {
             // Doesn't need to be 'initted' for this check.
