@@ -26,7 +26,8 @@ namespace gamescope::CommitQueue
 			return std::pair{ SelectionResult::Missing, selected };
 
 		// Fence completion order does not imply submission order, which FIFO and relative targets need.
-		const bool relative = (*selected)->present_timing.flags & k_uPresentTimingRelative;
+		const auto &timing = (*selected)->present_timing;
+		const bool relative = timing.target && ( timing.flags & k_uPresentTimingRelative );
 		const bool blocked = ( (*selected)->fifo || relative ) && std::any_of( queue.begin(), selected, [&]( const auto &commit )
 		{
 			return commit->surf == (*selected)->surf && ( commit->fifo || relative ) && !commit->done && !commit->abandoned;
