@@ -49,7 +49,7 @@ namespace gamescope
 
         bool WasCompositing() const;
         void UpdateWasCompositing( bool bCompositing );
-        void UpdateLastDrawTime( uint64_t ulNanos );
+        void UpdateLastDrawTime( uint64_t ulNanos, std::optional<uint64_t> oSubmitTime = std::nullopt );
 
         void WaitToBeArmed();
         void ArmNextVBlank( bool bPreemptive );
