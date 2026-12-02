@@ -2,6 +2,7 @@
 
 #include "backend.h"
 #include "waitable.h"
+#include "Utils/PresentTiming.h"
 #include "wayland_selection_helpers.hpp"
 
 #include <array>
@@ -63,6 +64,7 @@ struct CommitDoneEntry_t
 	uint64_t presentAnchorGrid;
 	uint64_t earliestPresentTime;
 	uint64_t earliestLatchTime;
+	gamescope::DeferredFifoLatch nestedFifoLatch = {};
 	bool fifo;
 };
 
