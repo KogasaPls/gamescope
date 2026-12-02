@@ -21,11 +21,31 @@ TEST_CASE( "Only nearest-cycle targets may present early", "[present_timing_sche
 	REQUIRE( PresentTargetThreshold( 0, k_uPresentTimingNearest, 16'666'667 ) == 0 );
 }
 
+TEST_CASE( "An untimed host can scan out as soon as the selected image is sent", "[present_timing_schedule]" )
+{
+	constexpr uint64_t target = 100, lead = 5;
+	CHECK( PredictPresentTime( target - lead, lead, 70, 10 ) == target );
+	CHECK( PresentTargetThreshold( target, 0, 10 ) == target );
+	CHECK( PresentTargetThreshold( target, k_uPresentTimingNearest, 10 ) == 96 );
+	CHECK( PresentTargetThreshold( target, k_uPresentTimingNearest, 0 ) == target );
+}
+
 TEST_CASE( "The vblank scheduler receives only monotonic timestamps", "[present_timing_schedule]" )
 {
 	CHECK( MonotonicFeedbackTime( CLOCK_MONOTONIC, 900, 1'000 ) == 900 );
 	CHECK( MonotonicFeedbackTime( CLOCK_REALTIME, 1'700'000'000'000'000'000, 1'000 ) == 1'000 );
 	CHECK( MonotonicFeedbackTime( -1, 900, 1'000 ) == 1'000 );
+}
+
+TEST_CASE( "A deferred timed FIFO latch owns only its unspent fixed refresh", "[present_timing_schedule]" )
+{
+	DeferredFifoLatch reservation;
+	CHECK_FALSE( reservation.CanResume( 0, 0, 10 ) );
+	reservation = { 13, 50 };
+	CHECK( reservation.CanResume( 13, 50, 10 ) );
+	CHECK_FALSE( reservation.CanResume( 13, 51, 10 ) );
+	CHECK_FALSE( reservation.CanResume( 14, 50, 10 ) );
+	CHECK_FALSE( reservation.CanResume( 13, 50, 0 ) );
 }
 
 TEST_CASE( "Relative targets count refreshes across re-anchored vblanks", "[present_timing_schedule]" )
@@ -108,6 +128,29 @@ TEST_CASE( "A latch after the timer wakeup misses that vblank", "[present_timing
 	REQUIRE( PredictFixedLatchPresentTime( 101, 100, 96, 16, true ) == 116 );
 	REQUIRE( PredictFixedLatchPresentTime( 97, 100, 101, 16, false ) == 100 );
 	REQUIRE( PredictFixedLatchPresentTime( UINT64_MAX - 1, UINT64_MAX - 4, UINT64_MAX - 8, 16, false ) == UINT64_MAX );
+}
+
+TEST_CASE( "A nested timed paint can reach the refresh before the next armed pass", "[present_timing_schedule]" )
+{
+	constexpr uint64_t now = 103'500'000, fired = 104'166'667, grid = 4'166'667;
+	const uint64_t armed = PredictFixedLatchPresentTime( now, fired + grid, 107'000'000, grid, true );
+	REQUIRE( armed == fired + grid );
+
+	const auto timed = LatchPresentEstimate( armed, true, now, fired, grid );
+	CHECK( timed.time == fired );
+	CHECK( timed.GuestTime( true, armed, now ) == fired );
+	PresentTimingAnchor source;
+	source.Latch( 0, timed.time, grid );
+	CHECK( ResolvePresentTarget( grid, k_uPresentTimingRelative, source.time ) == armed );
+
+	// The previous refresh is unavailable once latch time has passed it.
+	CHECK( LatchPresentEstimate( armed, true, fired + 1, fired, grid ).time == armed );
+	// An occluded window or an ordinary latch still uses the scheduled fixed pass.
+	const auto normal = LatchPresentEstimate( armed, false, now, fired, grid );
+	CHECK( normal.time == armed );
+	CHECK( normal.GuestTime( true, armed + grid, now ) == armed + grid );
+	// VRR has no fixed dispatch target. Its estimate must not predate the latch.
+	CHECK( normal.GuestTime( false, fired, armed + 1 ) == armed + 1 );
 }
 
 TEST_CASE( "Interpolated presents use the previous source scanout", "[present_timing_schedule]" )
