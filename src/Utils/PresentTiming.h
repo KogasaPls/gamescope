@@ -52,6 +52,19 @@ namespace gamescope
         return clock == CLOCK_MONOTONIC ? presented : received;
     }
 
+    // Only the FIFO entry admitted on this fixed refresh can finish on its timer.
+    // A different FIFO latch spends the window's opportunity in the meantime.
+    struct DeferredFifoLatch
+    {
+        uint64_t pass = UINT64_MAX;
+        uint64_t previousLatch = 0;
+
+        bool CanResume( uint64_t currentPass, uint64_t lastLatch, uint32_t hostCycle ) const
+        {
+            return hostCycle && pass == currentPass && previousLatch == lastLatch;
+        }
+    };
+
     // Each flip re-anchors the vblank grid, so count refreshes from an anchor on the same grid.
     inline bool PresentTargetReached( uint64_t threshold, uint64_t predicted, uint64_t anchor, uint64_t anchorGrid, uint64_t grid, uint32_t milliHz = 0 )
     {
@@ -85,6 +98,24 @@ namespace gamescope
             return now;
         uint64_t remainder = ( now - target ) % interval;
         return SaturatingPresentAdd( now, remainder ? interval - remainder : 0 );
+    }
+
+    struct PresentEstimate
+    {
+        uint64_t time = 0;
+        bool nestedTimedPaint = false;
+
+        uint64_t GuestTime( bool fixed, uint64_t dispatchTarget, uint64_t latch ) const
+        {
+            return fixed && !nestedTimedPaint ? dispatchTarget : std::max( time, latch );
+        }
+    };
+
+    inline PresentEstimate LatchPresentEstimate( uint64_t scheduled, bool nestedTimedPaint,
+        uint64_t now, uint64_t lastTarget, uint64_t grid )
+    {
+        // A timed paint can submit after the normal wake but before that host refresh.
+        return { nestedTimedPaint ? PredictFixedPresentTime( now, lastTarget, grid ) : scheduled, nestedTimedPaint };
     }
 
     // A latch outside the pass that flips for target must also beat its wakeup.
