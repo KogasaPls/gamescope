@@ -29,7 +29,7 @@
     it.
   </description>
 
-  <interface name="gamescope_swapchain_factory_v2" version="2">
+  <interface name="gamescope_swapchain_factory_v2" version="3">
     <request name="destroy" type="destructor"></request>
 
     <request name="create_swapchain">
@@ -58,7 +58,7 @@
     </request>
   </interface>
 
-  <interface name="gamescope_swapchain" version="2">
+  <interface name="gamescope_swapchain" version="3">
     <request name="destroy" type="destructor"></request>
 
     <request name="override_window_content">
@@ -207,8 +207,9 @@
     </event>
 
     <enum name="present_timing_flags" bitfield="true" since="2">
-      <entry name="relative" value="1" summary="target is a duration after this swapchain's previous expected scanout"/>
+      <entry name="relative" value="1" summary="target is a duration after this swapchain's previous expected source scanout"/>
       <entry name="nearest_refresh_cycle" value="2" summary="allow presentation less than half an effective refresh cycle early"/>
+      <entry name="generated" value="4" since="3" summary="this interpolated frame does not advance the source frame anchor"/>
     </enum>
 
     <request name="set_present_timing" since="2">
@@ -263,5 +264,16 @@
       <arg name="refresh_interval_hi" type="uint" summary="high part of base refresh interval in nanoseconds"/>
       <arg name="refresh_interval_lo" type="uint" summary="low part of base refresh interval in nanoseconds"/>
     </event>
+    <request name="add_present_time_feedback" since="3">
+      <description summary="also report legacy display timing for this commit">
+        Attach legacy feedback to this swapchain's pending set_present_timing
+        request. This preserves both reports when a client requests both timing
+        APIs for a single present. The timing request supplies the scanout
+        target. The values here are echoed in the legacy feedback event.
+      </description>
+      <arg name="present_id" type="uint" summary="application's legacy presentation ID"/>
+      <arg name="desired_present_time_hi" type="uint" summary="high part of the legacy desired time"/>
+      <arg name="desired_present_time_lo" type="uint" summary="low part of the legacy desired time"/>
+    </request>
   </interface>
 </protocol>
