@@ -328,6 +328,8 @@ struct FrameInfo_t
 
 		GamescopeUpscaleFilter filter = GamescopeUpscaleFilter::LINEAR;
 
+		std::shared_ptr<gamescope::CReleaseTimelinePoint> producerRelease;
+		bool contentsReady = false; // All writes to this image completed before layer selection.
 		bool blackBorder = false;
 		bool applyColorMgmt = false; // drm only
 
@@ -400,13 +402,14 @@ struct FrameInfo_t
 		void pop()
 		{
 			assert( m_nCount > 0 );
-			m_nCount--;
+			m_Layers[ --m_nCount ] = {};
 		}
 
 		void truncate( int nCount )
 		{
 			assert( nCount >= 0 && nCount <= m_nCount );
-			m_nCount = nCount;
+			while ( m_nCount > nCount )
+				pop();
 		}
 
 		int count() const { return m_nCount; }
@@ -475,6 +478,7 @@ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
 bool vulkan_init_formats(void);
 bool vulkan_make_output();
 
+bool allDMABUFsEqual( const wlr_dmabuf_attributes *pDMA );
 gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
 gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
 gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );

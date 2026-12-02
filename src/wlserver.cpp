@@ -151,29 +151,14 @@ static std::shared_ptr<gamescope::PresentTimingRoute> present_timing_route( stru
 	return route != s_PresentTimingRoutes.end() ? route->second : nullptr;
 }
 
-ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
+ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, wlserver_buffer_sync sync )
 {
 	auto wl_surf = get_wl_surface_info( surf );
 
 	const auto& pFeedback = wlserver_surface_swapchain_feedback(surf);
 
-	bool bExplicitSync = wl_surf->pSyncobjSurface && wl_surf->pSyncobjSurface->HasExplicitSync();
-
-	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint;
-	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
-	if ( bExplicitSync )
-	{
-		pAcquirePoint = wl_surf->pSyncobjSurface->ExtractAcquireTimelinePoint();
-		pReleasePoint = wl_surf->pSyncobjSurface->ExtractReleaseTimelinePoint();
-
-		if ( cv_drm_debug_syncobj_force_wait_on_commit )
-		{
-			if ( !pAcquirePoint->Wait() )
-				wl_log.errorf( "drmSyncobjWait failed!" );
-		}
-	}
-
-	wl_surf->pLastAcquirePoint = pAcquirePoint;
+	if ( sync.acquire && cv_drm_debug_syncobj_force_wait_on_commit && !sync.acquire->Wait() )
+		wl_log.errorf( "drmSyncobjWait failed!" );
 
 	ResListEntry_t newEntry = ResListEntry_t {
 		surf,
@@ -183,8 +168,8 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 		pFeedback,
 		std::move(wl_surf->pending_presentation_feedbacks),
 		std::move( wl_surf->present_timing ),
-		std::move( pAcquirePoint ),
-		std::move( pReleasePoint ),
+		std::move( sync.acquire ),
+		std::move( sync.release ),
 	};
 	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
@@ -232,6 +217,13 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 }
 
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
+	auto *surface = get_wl_surface_info( wlr_surface );
+	std::unique_ptr<wlserver_buffer_sync> attachment{ std::exchange( surface->appliedSync, nullptr ) };
+	if ( wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER )
+	{
+		surface->pLastAcquirePoint = attachment ? attachment->acquire : nullptr;
+		surface->lastReleasePoint = attachment ? attachment->release : nullptr;
+	}
 	wlr_surface->current.committed = 0;
 
 	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
@@ -265,6 +257,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
 	if ( tex == NULL )
 	{
+		get_wl_surface_info( wlr_surface )->pChildReleasePoint.reset();
 		return;
 	}
 
@@ -272,7 +265,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
 
-	ResListEntry_t entry = PrepareCommit( wlr_surface, buf );
+	ResListEntry_t entry = PrepareCommit( wlr_surface, buf, { surface->pLastAcquirePoint, surface->lastReleasePoint.lock() } );
 
 	if (wlserver_x11_surface_info)
 	{
@@ -286,6 +279,8 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	else if ( wlr_subsurface_try_from_wlr_surface( wlr_surface ) ||
 	          wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
 	{
+		// The surface tree may paint this image again after the host releases it.
+		get_wl_surface_info( wlr_surface )->pChildReleasePoint = entry.pReleasePoint;
 		// Popups and subsurfaces need to import their buffer before the surface tree
 		// can be painted. Save the commit in the queue for doing this later.
 		{
@@ -872,6 +867,12 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	{
 		surf->pSyncobjSurface->Detach();
 		assert( surf->pSyncobjSurface == nullptr );
+	}
+
+	if ( surf->syncState.surface )
+	{
+		wl_list_remove( &surf->syncCommit.link );
+		wlr_surface_synced_finish( &surf->syncState );
 	}
 
 	surf->wlr->data = nullptr;
