@@ -21,6 +21,8 @@ struct WaylandTestServer {
     uint64_t serial;
     uint64_t target;
     uint32_t flags;
+    std::optional<uint32_t> googleId;
+    uint64_t googleTarget = 0;
   };
 
   wl_display *server = wl_display_create();
@@ -136,6 +138,11 @@ struct WaylandTestServer {
                                uint32_t targetHi, uint32_t targetLo, uint32_t flags) {
         static_cast<WaylandTestServer *>(wl_resource_get_user_data(resource))->timingRequests.push_back({
           (uint64_t(serialHi) << 32) | serialLo, (uint64_t(targetHi) << 32) | targetLo, flags});
+      },
+      .add_present_time_feedback = [](wl_client *, wl_resource *resource, uint32_t presentId, uint32_t hi, uint32_t lo) {
+        auto &request = static_cast<WaylandTestServer *>(wl_resource_get_user_data(resource))->timingRequests.back();
+        request.googleId = presentId;
+        request.googleTarget = (uint64_t(hi) << 32) | lo;
       },
     };
     self->swapchains.push_back(resource);
