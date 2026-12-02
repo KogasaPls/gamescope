@@ -23,6 +23,7 @@ void steamcompmgr_main(int argc, char **argv);
 #include "mangoapp_control.h"
 
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <memory>
 #include <string>
@@ -143,6 +144,7 @@ extern uint64_t g_lastWinSeq;
 
 void nudge_steamcompmgr( void );
 void MakeFocusDirty();
+std::optional<bool> CursorCompositionOverride();
 void force_repaint( void );
 
 // Per-connector stat snapshot for typed mangoapp streams.
