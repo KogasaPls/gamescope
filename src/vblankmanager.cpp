@@ -269,11 +269,11 @@ namespace gamescope
 		m_bCurrentlyCompositing = bCompositing;
 	}
 
-	void CVBlankTimer::UpdateLastDrawTime( uint64_t ulNanos )
+	void CVBlankTimer::UpdateLastDrawTime( uint64_t ulNanos, std::optional<uint64_t> oSubmitTime )
 	{
 		m_ulLastDrawTime = ulNanos;
 
-		uint64_t ulSubmitTime = get_time_in_nanos() - m_ulLastWakeupTime;
+		uint64_t ulSubmitTime = oSubmitTime ? *oSubmitTime : get_time_in_nanos() - m_ulLastWakeupTime;
 		ulSubmitTime = std::min<uint64_t>( ulSubmitTime, mHzToRefreshCycle( GetRefresh() ) / 2 );
 
 		uint64_t ulRollingMax = m_ulVRRRollingMaxSubmitTime;
