@@ -18,6 +18,7 @@ namespace
 		struct
 		{
 			uint32_t flags = 0;
+			uint64_t target = 0;
 		} present_timing;
 	};
 	using Queue = std::vector<std::shared_ptr<Commit>>;
@@ -28,6 +29,7 @@ namespace
 	auto MakeRelative( uint64_t id, uintptr_t surf = 1 )
 	{
 		auto commit = MakeCommit( id, surf, false );
+		commit->present_timing.target = 100;
 		commit->present_timing.flags = gamescope::k_uPresentTimingRelative;
 		return commit;
 	}
@@ -102,5 +104,11 @@ TEST_CASE("Relative ordering stays within the submitting surface", "[commit_queu
 
 TEST_CASE("Untimed mailbox frames still supersede unfinished predecessors", "[commit_queue]") {
 	Queue queue{ MakeRelative(1), MakeCommit(2, 1, false) };
+	REQUIRE(Select(queue, 2).first == SelectionResult::Ready);
+}
+
+TEST_CASE("Zero relative duration leaves mailbox selection untimed", "[commit_queue]") {
+	Queue queue{ MakeCommit(1, 1, false), MakeRelative(2) };
+	queue[1]->present_timing.target = 0;
 	REQUIRE(Select(queue, 2).first == SelectionResult::Ready);
 }
