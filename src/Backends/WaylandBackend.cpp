@@ -359,6 +359,7 @@ namespace gamescope
         void CommitLibDecor( libdecor_configuration *pConfiguration );
         void Commit();
 
+        bool UsesExplicitSync() const { return m_pSyncSurface && m_bHasAttachedBuffer; }
         wl_surface *GetSurface() const { return m_pSurface; }
         libdecor_frame *GetFrame() const { return m_pFrame; }
         libdecor_window_state GetWindowState() const { return m_eWindowState; }
@@ -666,7 +667,17 @@ namespace gamescope
         void Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback );
         static const wp_presentation_feedback_listener s_PresentationFeedbackListener;
         static constexpr size_t k_uMaxPendingFeedbacks = 64;
-        std::vector<struct wp_presentation_feedback *> m_PendingFeedbacks;
+        struct Feedback
+        {
+            struct wp_presentation_feedback *proxy;
+            uint64_t commitNs;
+            bool composite;
+            bool explicitSync;
+            FrameInfo_t::GuestFrameTiming guest{};
+        };
+        std::vector<Feedback> m_PendingFeedbacks;
+        void FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
+            uint64_t presented = 0, uint64_t sequence = 0, uint32_t refresh = 0, uint32_t flags = 0 );
 
         void UpdateViewport( const FrameInfo_t *pFrameInfo );
         app_viewport::Rect m_Viewport;
@@ -1230,6 +1241,7 @@ namespace gamescope
         std::vector<CWaylandFb *> m_HostHeldFbs;
         wp_presentation *m_pPresentation = nullptr;
         clockid_t m_nPresentationClock = -1;
+        std::unique_ptr<FILE, decltype( []( FILE *file ){ fclose( file ); } )> m_pFrameLog;
         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
         wp_color_manager_v1 *m_pWPColorManager = nullptr;
         wl_event_queue *m_pImageDescriptionQueue = nullptr;
@@ -1461,8 +1473,8 @@ namespace gamescope
         m_pBackend->OnConnectorDestroyed( this );
         // Destroying the proxy also drops any event libwayland has queued for
         // it, so no callback can reach this connector after here.
-        for ( struct wp_presentation_feedback *pFeedback : m_PendingFeedbacks )
-            wp_presentation_feedback_destroy( pFeedback );
+        while ( !m_PendingFeedbacks.empty() )
+            FinishFeedback( m_PendingFeedbacks.back().proxy, "shutdown" );
         for ( CWaylandPlane &plane : m_Planes )
             plane.Shutdown();
     }
@@ -1724,8 +1736,26 @@ namespace gamescope
 
         RequestPresentationFeedback( NestedContentPlane( m_bVisible, bNeedsFullComposite, bNeedsBacking, m_Planes[1].GetCurrentState().has_value() ) );
 
+        m_PendingFeedbacks.back().composite = bNeedsFullComposite;
+        // Only a single visible image has an unambiguous guest-to-host join.
+        // Guest timestamps are monotonic. Other host clock domains cannot be subtracted.
+        if ( pFrameInfo->baseFrame.id && m_pBackend->m_pFrameLog && m_pBackend->m_nPresentationClock == CLOCK_MONOTONIC &&
+             m_bVisible && pFrameInfo->layers.count() == 1 )
+        {
+            const auto state = m_Planes[m_uContentPlane].GetCurrentState();
+            if ( state && state->pBuffer != m_pBackend->GetBlackFb()->GetHostBuffer() )
+                m_PendingFeedbacks.back().guest = pFrameInfo->baseFrame;
+        }
         for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
+        {
+            if ( i == 0 && m_pBackend->m_pFrameLog )
+            {
+                timespec now{};
+                if ( clock_gettime( m_pBackend->m_nPresentationClock, &now ) == 0 )
+                    m_PendingFeedbacks.back().commitNs = uint64_t( now.tv_sec ) * 1'000'000'000 + now.tv_nsec;
+            }
             m_Planes[i].Commit();
+        }
 
         wl_display_flush( m_pBackend->GetDisplay() );
 
@@ -1745,7 +1775,7 @@ namespace gamescope
         m_uContentPlane = uContentPlane;
         struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_Planes[m_uContentPlane].GetSurface() );
         wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
-        m_PendingFeedbacks.push_back( pFeedback );
+        m_PendingFeedbacks.push_back( { pFeedback, 0, false, m_Planes[uContentPlane].UsesExplicitSync() } );
 
         if ( m_PendingFeedbacks.size() > k_uMaxPendingFeedbacks )
         {
@@ -1756,8 +1786,7 @@ namespace gamescope
                 xdg_log.errorf( "More than %zu presentation feedbacks are outstanding. Dropping the oldest.", k_uMaxPendingFeedbacks );
             }
 
-            wp_presentation_feedback_destroy( m_PendingFeedbacks.front() );
-            m_PendingFeedbacks.erase( m_PendingFeedbacks.begin() );
+            FinishFeedback( m_PendingFeedbacks.front().proxy, "overflow" );
         }
     }
 
@@ -2586,19 +2615,32 @@ namespace gamescope
         }
 
         GetVBlankTimer().MarkVBlank( MonotonicFeedbackTime( m_pBackend->m_nPresentationClock, ulTime, get_time_in_nanos() ), true );
-        std::erase( m_PendingFeedbacks, pFeedback );
-        wp_presentation_feedback_destroy( pFeedback );
+        FinishFeedback( pFeedback, "presented", ulTime, ( uint64_t( uSeqHi ) << 32 ) | uSeqLo, uRefreshCycle, uFlags );
 
         // Nudge so that steamcompmgr releases commits.
         nudge_steamcompmgr();
     }
     void CWaylandConnector::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
     {
-        std::erase( m_PendingFeedbacks, pFeedback );
-        wp_presentation_feedback_destroy( pFeedback );
+        FinishFeedback( pFeedback, "discarded" );
 
         // Nudge so that steamcompmgr releases commits.
         nudge_steamcompmgr();
+    }
+
+    void CWaylandConnector::FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
+        uint64_t presented, uint64_t sequence, uint32_t refresh, uint32_t flags )
+    {
+        auto it = std::ranges::find( m_PendingFeedbacks, proxy, &Feedback::proxy );
+        if ( it != m_PendingFeedbacks.end() )
+        {
+            if ( m_pBackend->m_pFrameLog )
+                fprintf( m_pBackend->m_pFrameLog.get(), "%" PRIu64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%u,%u,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                    GetVirtualConnectorKey(), it->commitNs, result, presented, sequence, refresh, flags, it->composite, it->explicitSync,
+                    it->guest.id, it->guest.ready, it->guest.latch );
+            m_PendingFeedbacks.erase( it );
+        }
+        wp_presentation_feedback_destroy( proxy );
     }
 
     void CWaylandPlane::Wayland_FrogColorManagedSurface_PreferredMetadata(
@@ -2918,6 +2960,18 @@ namespace gamescope
 
     bool CWaylandBackend::PostInit()
     {
+        if ( const char *path = getenv( "GAMESCOPE_HOST_FRAME_LOG" ); path && path[0] )
+        {
+            m_pFrameLog.reset( fopen( path, "wex" ) );
+            if ( m_pFrameLog )
+            {
+                setvbuf( m_pFrameLog.get(), nullptr, _IOLBF, 0 );
+                fputs( "connector,commit_ns,result,presented_ns,sequence,refresh_ns,flags,composited,explicit_sync,guest_frame_id,ready_ns,latch_ns\n", m_pFrameLog.get() );
+            }
+            else
+                xdg_log.errorf_errno( "Failed to create host frame log at %s", path );
+        }
+
         if ( m_pSinglePixelBufferManager )
         {
             wl_buffer *pBlackBuffer = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer( m_pSinglePixelBufferManager, 0, 0, 0, ~0u );
