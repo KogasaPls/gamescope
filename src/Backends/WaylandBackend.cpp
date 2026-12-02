@@ -28,6 +28,8 @@
 #include <csignal>
 #include <sys/mman.h>
 #include <poll.h>
+#include <sys/eventfd.h>
+#include "Timeline.h"
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 #include <libdecor.h>
@@ -36,6 +38,7 @@
 #include <wayland-client.h>
 #include <xdg-shell-client-protocol.h>
 #include <linux-dmabuf-v1-client-protocol.h>
+#include <linux-drm-syncobj-v1-client-protocol.h>
 #include <viewporter-client-protocol.h>
 #include <single-pixel-buffer-v1-client-protocol.h>
 #include <presentation-time-client-protocol.h>
@@ -64,6 +67,8 @@ extern bool fadingOut;
 extern std::string g_reshade_effect;
 
 using namespace std::literals;
+
+extern gamescope::CWaiter<> g_SteamCompMgrWaiter;
 
 static LogScope xdg_log( "xdg_backend" );
 
@@ -135,6 +140,9 @@ namespace gamescope
 
     gamescope::ConVar<bool> cv_wayland_output_ring_backpressure( "wayland_output_ring_backpressure", true,
         "Keep displaying the previous frame while the host holds every output ring slot. Disabling this permits overwriting a held buffer." );
+
+    gamescope::ConVar<bool> cv_wayland_explicit_sync( "wayland_explicit_sync", true,
+        "Pass completed image writes to the host compositor using DRM syncobj timelines." );
 
     class CWaylandConnector;
     class CWaylandPlane;
@@ -342,7 +350,7 @@ namespace gamescope
 
         uint32_t GetScale() const;
 
-        void Present( std::optional<WaylandPlaneState> oState );
+        void Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb = nullptr, const FrameInfo_t::Layer_t *pLayer = nullptr );
         // If the layer places a client surface's buffer on the plane, stores
         // the surface and the host's scanout tranche for the plane in
         // *pScanoutPlane.
@@ -433,6 +441,7 @@ namespace gamescope
         // The host's scanout tranche for this surface, from its latest feedback.
         std::optional<DmabufFeedbackTranche> m_oHostScanoutTranche;
         bool m_bTearingHintAsync = false;
+        wp_linux_drm_syncobj_surface_v1 *m_pSyncSurface = nullptr;
         wp_tearing_control_v1 *m_pTearingControl = nullptr;
         wp_content_type_v1 *m_pContentType = nullptr;
         wl_subsurface *m_pSubsurface = nullptr;
@@ -680,12 +689,16 @@ namespace gamescope
         ~CWaylandFb();
 
         void OnCompositorAcquire();
+        // Explicit attachments use a distinct wl_buffer. A late wl_buffer.release
+        // for one must never drop the implicit hold on the other.
+        wl_buffer *m_pExplicitBuffer = nullptr;
+        uint32_t m_nExplicitUses = 0;
         void OnCompositorRelease();
 
         // wl_buffer.release arrives once, on the buffer's last unlock, and a
         // commit that attaches it again locks it before the old lock drops,
         // so the flag stays exact for a buffer re-attached while held.
-        virtual bool IsHeldByCompositor() const override { return m_bCompositorAcquired; }
+        virtual bool IsHeldByCompositor() const override { return m_bCompositorAcquired || m_nExplicitUses; }
 
         wl_buffer *GetHostBuffer() const { return m_pHostBuffer; }
         wlr_buffer *GetClientBuffer() const { return m_pClientBuffer; }
@@ -699,6 +712,89 @@ namespace gamescope
         wlr_buffer *m_pClientBuffer = nullptr;
         bool m_bCompositorAcquired = false;
     };
+    // One outstanding attachment per timeline, even when two surfaces attach
+    // the same framebuffer. The host may retire commits in either order.
+    class CWaylandReleaseSlot final : public IWaitable
+    {
+    public:
+        ~CWaylandReleaseSlot()
+        {
+            if ( m_uHandle )
+                drmSyncobjDestroy( CTimeline::GetDrmRenderFD(), m_uHandle );
+            if ( m_nEvent >= 0 )
+                close( m_nEvent ); // also unregisters the fd from epoll
+            if ( m_pHostTimeline )
+                wp_linux_drm_syncobj_timeline_v1_destroy( m_pHostTimeline );
+            DropBuffer();
+        }
+
+        bool Init( wp_linux_drm_syncobj_manager_v1 *pManager )
+        {
+            int drmFd = CTimeline::GetDrmRenderFD();
+            int syncFd = -1;
+            if ( drmSyncobjCreate( drmFd, 0, &m_uHandle ) != 0 ||
+                 drmSyncobjTimelineSignal( drmFd, &m_uHandle, &m_ulPoint, 1 ) != 0 ||
+                 drmSyncobjHandleToFD( drmFd, m_uHandle, &syncFd ) != 0 )
+                return false;
+            m_pHostTimeline = wp_linux_drm_syncobj_manager_v1_import_timeline( pManager, syncFd );
+            close( syncFd );
+            m_nEvent = eventfd( 0, EFD_CLOEXEC | EFD_NONBLOCK );
+            return m_pHostTimeline && m_nEvent >= 0 && g_SteamCompMgrWaiter.AddWaitable( this );
+        }
+
+        bool Available() const { return !m_pFb; }
+        int GetFD() override { return m_nEvent; }
+        void OnPollIn() override
+        {
+            uint64_t value;
+            if ( eventfd_read( m_nEvent, &value ) == 0 )
+                DropBuffer();
+        }
+
+        bool Attach( wp_linux_drm_syncobj_surface_v1 *pSurface, CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wp_linux_drm_syncobj_manager_v1 *pManager )
+        {
+            // The previous release (or initial point 1) is already signalled.
+            // Only images with proven producer completion can use it as acquire.
+            // A child surface may still be rendering. Forward its acquire
+            // timeline without holding up the compositor thread.
+            auto *pAcquire = m_pHostTimeline;
+            uint64_t acquire = m_ulPoint;
+            if ( layer.acquirePoint )
+            {
+                pAcquire = wp_linux_drm_syncobj_manager_v1_import_timeline( pManager, layer.acquirePoint->GetTimeline()->GetSyncobjFd() );
+                if ( !pAcquire )
+                    return false;
+                acquire = layer.acquirePoint->GetPoint();
+            }
+            defer( if ( pAcquire != m_pHostTimeline ) wp_linux_drm_syncobj_timeline_v1_destroy( pAcquire ) );
+            const uint64_t next = m_ulPoint + 1;
+            if ( drmSyncobjEventfd( CTimeline::GetDrmRenderFD(), m_uHandle, next, m_nEvent, 0 ) != 0 )
+                return false;
+            m_pFb = pFb;
+            m_pProducerRelease = layer.producerRelease;
+            ++pFb->m_nExplicitUses;
+            wp_linux_drm_syncobj_surface_v1_set_acquire_point( pSurface, pAcquire, acquire >> 32, uint32_t( acquire ) );
+            wp_linux_drm_syncobj_surface_v1_set_release_point( pSurface, m_pHostTimeline, next >> 32, uint32_t( next ) );
+            m_ulPoint = next;
+            return true;
+        }
+
+    private:
+        void DropBuffer()
+        {
+            if ( m_pFb )
+                --m_pFb->m_nExplicitUses;
+            m_pFb = nullptr;
+            m_pProducerRelease.reset();
+        }
+        int m_nEvent = -1;
+        uint64_t m_ulPoint = 1;
+        uint32_t m_uHandle = 0;
+        wp_linux_drm_syncobj_timeline_v1 *m_pHostTimeline = nullptr;
+        Rc<CWaylandFb> m_pFb;
+        std::shared_ptr<CReleaseTimelinePoint> m_pProducerRelease;
+    };
+
     const wl_buffer_listener CWaylandFb::s_BufferListener =
     {
         .release = WAYLAND_USERDATA_TO_THIS( CWaylandFb, Wayland_Buffer_Release ),
@@ -1020,6 +1116,8 @@ namespace gamescope
         void OnFbAcquired( CWaylandFb *pFb ) { m_HostHeldFbs.push_back( pFb ); }
         void OnFbReleased( CWaylandFb *pFb ) { std::erase( m_HostHeldFbs, pFb ); }
         void ReleaseHostHeldFbs();
+        wl_buffer *ImportHostBuffer( wlr_dmabuf_attributes *pDmaBuf );
+        bool SetSyncPoints( CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wl_surface *pSurface, wp_linux_drm_syncobj_surface_v1 *&pSyncSurface );
 
 		wl_region *GetEmptyRegion() const { return m_pEmptyRegion; }
         wl_region *GetFullRegion() const { return m_pFullRegion; }
@@ -1126,6 +1224,9 @@ namespace gamescope
         Rc<CWaylandFb> m_BlackFb;
         OwningRc<CWaylandFb> m_pOwnedBlackFb;
         OwningRc<CVulkanTexture> m_pBlackTexture;
+        wp_linux_drm_syncobj_manager_v1 *m_pSyncManager = nullptr;
+        bool m_bSyncFailed = false;
+        std::vector<std::unique_ptr<CWaylandReleaseSlot>> m_ReleaseSlots;
         std::vector<CWaylandFb *> m_HostHeldFbs;
         wp_presentation *m_pPresentation = nullptr;
         clockid_t m_nPresentationClock = -1;
@@ -1291,6 +1392,8 @@ namespace gamescope
 
     CWaylandFb::~CWaylandFb()
     {
+        if ( m_pExplicitBuffer )
+            wl_buffer_destroy( m_pExplicitBuffer );
         // I own the pHostBuffer.
         wl_buffer_destroy( m_pHostBuffer );
         m_pHostBuffer = nullptr;
@@ -1529,7 +1632,12 @@ namespace gamescope
             bNeedsFullComposite |= !g_reshade_effect.empty();
 
             for ( int i = 0; i < pFrameInfo->layers.count(); i++ )
-                bNeedsFullComposite |= pFrameInfo->layers.get( i ).tex != nullptr && !pFrameInfo->layers.get( i ).tex->GetBackendFb();
+            {
+                const auto &layer = pFrameInfo->layers.get( i );
+                bNeedsFullComposite |= layer.tex && !layer.tex->GetBackendFb();
+                if ( layer.acquirePoint && ( !cv_wayland_explicit_sync || !m_pBackend->m_pSyncManager || m_pBackend->m_bSyncFailed ) )
+                    bNeedsFullComposite = true; // Vulkan consumes the pending acquire.
+            }
 
             if ( g_bOutputHDREnabled )
                 bNeedsFullComposite |= g_bHDRItmEnable;
@@ -1598,6 +1706,7 @@ namespace gamescope
                 compositeLayer.scale.y = 1.0;
                 compositeLayer.opacity = 1.0;
                 compositeLayer.zpos = g_zposBase;
+                compositeLayer.contentsReady = true;
 
                 compositeLayer.tex = vulkan_get_last_output_image( false, false );
                 compositeLayer.applyColorMgmt = false;
@@ -1874,6 +1983,9 @@ namespace gamescope
             wp_image_description_v1_destroy( m_pCurrentImageDescription );
         m_pCurrentImageDescription = nullptr;
 
+        if ( m_pSyncSurface )
+            wp_linux_drm_syncobj_surface_v1_destroy( std::exchange( m_pSyncSurface, nullptr ) );
+
         if ( m_pSubsurface )
             wl_subsurface_destroy( m_pSubsurface );
         m_pSubsurface = nullptr;
@@ -2001,7 +2113,7 @@ namespace gamescope
         return m_uFractionalScale;
     }
 
-    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState )
+    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb, const FrameInfo_t::Layer_t *pLayer )
     {
         // Unmapping the toplevel makes the host drop the window, and a tiling
         // host reflows its layout around the gap, so it shows black instead.
@@ -2233,9 +2345,29 @@ namespace gamescope
             if ( m_pFrame && m_bUnmappedAwaitingConfigure )
                 return;
 
+            wl_buffer *pBuffer = oState->pBuffer;
+            if ( pLayer && ( pLayer->contentsReady || pLayer->acquirePoint ) && m_pBackend->SetSyncPoints( pFb, *pLayer, m_pSurface, m_pSyncSurface ) )
+            {
+                pBuffer = pFb->m_pExplicitBuffer;
+            }
+            else
+            {
+                // Includes the single-pixel black backing, which is not a DMA-BUF.
+                if ( m_pSyncSurface )
+                    wp_linux_drm_syncobj_surface_v1_destroy( std::exchange( m_pSyncSurface, nullptr ) );
+                if ( pLayer && pLayer->acquirePoint )
+                {
+                    // Local setup failed mid-frame. Keep displaying the previous
+                    // buffer until the next repaint composites with the real fence.
+                    m_pBackend->m_bSyncFailed = true;
+                    force_repaint();
+                    return;
+                }
+                if ( pFb )
+                    pFb->OnCompositorAcquire();
+            }
             m_bHasAttachedBuffer = true;
-
-            wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
+            wl_surface_attach( m_pSurface, pBuffer, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
             wl_surface_set_buffer_scale( m_pSurface, 1 );
@@ -2327,7 +2459,6 @@ namespace gamescope
 
             if ( oState )
             {
-                pWaylandFb->OnCompositorAcquire();
                 oState->pBuffer = pWaylandFb->GetHostBuffer();
             }
         }
@@ -2335,7 +2466,9 @@ namespace gamescope
         if ( pScanoutPlane && oState && pLayer->surface )
             *pScanoutPlane = { pLayer->surface, m_oHostScanoutTranche ? &*m_oHostScanoutTranche : nullptr };
 
-        Present( std::move( oState ) );
+        if ( !oState )
+            pWaylandFb = nullptr;
+        Present( std::move( oState ), pWaylandFb, pWaylandFb ? pLayer : nullptr );
     }
 
     void CWaylandConnector::UpdateVRRRefreshRate()
@@ -2658,6 +2791,9 @@ namespace gamescope
 
     CWaylandBackend::~CWaylandBackend()
     {
+        m_ReleaseSlots.clear();
+        if ( m_pSyncManager )
+            wp_linux_drm_syncobj_manager_v1_destroy( m_pSyncManager );
         m_Selection.Shutdown();
         if ( m_pToplevelTagManager )
             xdg_toplevel_tag_manager_v1_destroy( m_pToplevelTagManager );
@@ -2903,7 +3039,12 @@ namespace gamescope
         // back what the host held, so clients have their buffers during the
         // shutdown grace period.
         if ( wl_display_get_error( m_pDisplay ) )
+        {
+            m_bSyncFailed = true;
+            // A protocol error can precede scanout retirement. Explicit holds
+            // still listen for the host signal during the shutdown grace period.
             ReleaseHostHeldFbs();
+        }
 
         if (CompositesHostXTestCursor() != m_bHostXTestCursorComposited)
         {
@@ -2919,7 +3060,41 @@ namespace gamescope
         return std::make_shared<BackendBlob>( data );
     }
 
+    bool CWaylandBackend::SetSyncPoints( CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wl_surface *pSurface, wp_linux_drm_syncobj_surface_v1 *&pSyncSurface )
+    {
+        if ( !cv_wayland_explicit_sync || !pFb->m_pExplicitBuffer || m_bSyncFailed )
+            return false;
+        auto it = std::find_if( m_ReleaseSlots.begin(), m_ReleaseSlots.end(), []( const auto &slot ){ return slot->Available(); } );
+        if ( it == m_ReleaseSlots.end() )
+        {
+            auto slot = std::make_unique<CWaylandReleaseSlot>();
+            if ( slot->Init( m_pSyncManager ) )
+                it = m_ReleaseSlots.insert( it, std::move( slot ) );
+        }
+        if ( it != m_ReleaseSlots.end() )
+        {
+            if ( !pSyncSurface )
+                pSyncSurface = wp_linux_drm_syncobj_manager_v1_get_surface( m_pSyncManager, pSurface );
+            if ( pSyncSurface && (*it)->Attach( pSyncSurface, pFb, layer, m_pSyncManager ) )
+                return true;
+        }
+        xdg_log.errorf( "Host syncobj setup failed, using implicit sync for subsequent attachments" );
+        m_bSyncFailed = true;
+        return false;
+    }
+
     OwningRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+    {
+        wl_buffer *pBuffer = ImportHostBuffer( pDmaBuf );
+        if ( !pBuffer )
+            return nullptr;
+        auto *pFb = new CWaylandFb{ this, pBuffer };
+        if ( m_pSyncManager )
+            pFb->m_pExplicitBuffer = ImportHostBuffer( pDmaBuf );
+        return pFb;
+    }
+
+    wl_buffer *CWaylandBackend::ImportHostBuffer( wlr_dmabuf_attributes *pDmaBuf )
     {
         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
         if ( !pBufferParams )
@@ -2956,7 +3131,7 @@ namespace gamescope
 
         zwp_linux_buffer_params_v1_destroy( pBufferParams );
 
-        return new CWaylandFb{ this, pImportedBuffer };
+        return pImportedBuffer;
     }
 
     bool CWaylandBackend::UsesModifiers() const
@@ -3332,6 +3507,10 @@ namespace gamescope
         {
             m_pSeat = (wl_seat *)wl_registry_bind( pRegistry, uName, &wl_seat_interface, 8u );
             wl_seat_add_listener( m_pSeat, &s_SeatListener, this );
+        }
+        else if ( !strcmp( pInterface, wp_linux_drm_syncobj_manager_v1_interface.name ) )
+        {
+            m_pSyncManager = (wp_linux_drm_syncobj_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_linux_drm_syncobj_manager_v1_interface, 1u );
         }
         else if ( !strcmp( pInterface, wp_presentation_interface.name ) )
         {
