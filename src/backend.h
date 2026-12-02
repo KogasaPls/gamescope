@@ -283,6 +283,14 @@ namespace gamescope
         virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
         virtual bool ShouldPaintCursor() { return false; }
+
+        // Whether the backend shows the app's cursor itself while relative mouse
+        // mode holds the host pointer, by moving the host cursor to the nested pointer.
+        virtual bool ShowsCursorInRelativeMode() { return false; }
+
+        // The nested pointer moved, or the mapping from it to the host changed.
+        // May be called from any thread.
+        virtual void CursorMoved() {}
     };
 
     class IBackendFb : public IRcObject
