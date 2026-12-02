@@ -3637,7 +3637,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
-	if ( pTornCommit && pTornCommit->present_timing.serial )
+	if ( pTornCommit && pTornCommit->present_timing.HasFeedback() )
 	{
 		wlserver_lock();
 		wlserver_present_timing_report( pTornCommit->present_timing, pTornCommit->present_time, pTornCommit->latch_time,
@@ -8242,6 +8242,7 @@ static uint64_t s_PredictedPresentTime = 0;
 static uint64_t s_PredictedTearingPresentTime = 0;
 // Vblank spacing of those predictions, zero under VRR.
 static uint64_t s_PredictedRefreshGrid = 0;
+static uint32_t s_PredictedRefreshRateMilliHz = 0;
 
 static uint64_t predicted_present_time( const commit_t &commit )
 {
@@ -8264,8 +8265,8 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 		entry.earliestPresentTime = predicted;
 		entry.earliestLatchTime = now;
 		entry.presentAnchor = entry.timingFlags & gamescope::k_uPresentTimingRelative && entry.route
-			? entry.route->last_expected_present_time : 0;
-		entry.presentAnchorGrid = entry.presentAnchor ? entry.route->last_expected_refresh_grid : 0;
+			? entry.route->source_anchor.time : 0;
+		entry.presentAnchorGrid = entry.presentAnchor ? entry.route->source_anchor.grid : 0;
 		entry.desiredPresentTime = gamescope::ResolvePresentTarget( entry.desiredPresentTime,
 			entry.timingFlags, entry.presentAnchor );
 	}
@@ -8273,7 +8274,7 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 	// Only FIFO is paced by the limiter, mailbox frames can land on any vblank.
 	const uint64_t cycle = entry.fifo ? window_refresh_cycle( w ) : g_SteamCompMgrAppRefreshCycle;
 	uint64_t target = gamescope::PresentTargetThreshold( entry.desiredPresentTime, entry.timingFlags, cycle );
-	if ( gamescope::PresentTargetReached( target, predicted, entry.presentAnchor, entry.presentAnchorGrid, s_PredictedRefreshGrid ) )
+	if ( gamescope::PresentTargetReached( target, predicted, entry.presentAnchor, entry.presentAnchorGrid, s_PredictedRefreshGrid, s_PredictedRefreshRateMilliHz ) )
 		return false;
 
 	// A pass that does not hold latches the commit, so log only the first.
@@ -8310,10 +8311,7 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	(*selected)->latch_time = now;
 	(*selected)->predicted_present_time = predicted_present_time( **selected );
 	if ( entry.route )
-	{
-		entry.route->last_expected_present_time = (*selected)->predicted_present_time;
-		entry.route->last_expected_refresh_grid = s_PredictedRefreshGrid;
-	}
+		entry.route->source_anchor.Latch( entry.timingFlags, (*selected)->predicted_present_time, s_PredictedRefreshGrid );
 
 	// Window just got a new available commit, determine if that's worth a repaint
 
@@ -8835,7 +8833,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 			already_exists = true;
 	}
 
-	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.serial )
+	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.HasFeedback() )
 	{
 		wlserver_lock();
 		wlr_buffer_unlock( buf );
@@ -10982,6 +10980,7 @@ steamcompmgr_main(int argc, char **argv)
 		s_PredictedPresentTime = gamescope::PredictFixedLatchPresentTime( ulNow, latch.ulTargetVBlank,
 			latch.ulScheduledWakeupPoint, g_SteamCompMgrAppRefreshCycle, bIsVBlankFromTimer || armed );
 		// The armed schedule can carry a new refresh before this loop's cycles catch up.
+		s_PredictedRefreshRateMilliHz = latch.uRefreshRateMilliHz;
 		s_PredictedRefreshGrid = bVRR ? 0 : latch.ulRefreshCycle ? latch.ulRefreshCycle : g_SteamCompMgrAppRefreshCycle;
 		if ( bVRR )
 			s_PredictedPresentTime = s_PredictedTearingPresentTime = gamescope::PredictPresentTime( ulNow,
