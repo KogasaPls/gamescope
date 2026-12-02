@@ -62,6 +62,8 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 
 	uint64_t commitID = 0;
 	bool done = false;
+	bool waitsForAllPlanes = false;
+	std::shared_ptr<gamescope::CReleaseTimelinePoint> producerRelease;
 	std::atomic<bool> abandoned = false;
 	bool async = false;
 	bool fifo = false;
