@@ -285,7 +285,7 @@ namespace gamescope
         // Withdraw only a selection this backend published for a nested owner.
         virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
-        virtual bool ShouldPaintCursor() { return false; }
+        virtual bool ShouldPaintCursor( bool bForceRelative ) { return bForceRelative; }
     };
 
     class IBackendFb : public RcObjectOverridable
