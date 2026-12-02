@@ -1626,6 +1626,11 @@ bool CVulkanCmdBuffer::AddLayerDependencies( const FrameInfo_t &frame )
 				return false;
 			AddDependency( std::move( semaphore ), layer.acquirePoint->GetPoint() );
 		}
+
+		// A memoized texture can outlive the display's framebuffer hold.
+		// Keep this use of its pixels alive until the GPU finishes too.
+		if ( layer.producerRelease )
+			AddReleasePoint( layer.producerRelease );
 	}
 	return true;
 }
@@ -2128,7 +2133,7 @@ void CVulkanCmdBuffer::insertBarrier(bool flush)
 
 CVulkanDevice g_device;
 
-static bool allDMABUFsEqual( wlr_dmabuf_attributes *pDMA )
+bool allDMABUFsEqual( const wlr_dmabuf_attributes *pDMA )
 {
 	if ( pDMA->n_planes == 1 )
 		return true;
@@ -2148,7 +2153,7 @@ static bool allDMABUFsEqual( wlr_dmabuf_attributes *pDMA )
 			vk_log.errorf_errno( "fstat failed" );
 			return false;
 		}
-		if ( plane_stat.st_ino != first_stat.st_ino )
+		if ( plane_stat.st_dev != first_stat.st_dev || plane_stat.st_ino != first_stat.st_ino )
 			return false;
 	}
 

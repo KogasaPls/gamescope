@@ -2583,6 +2583,8 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 	layer->opacity = bOverrideOpacity ? flOpacityScale : base.opacity * flOpacityScale;
 
 	layer->tex = commit->GetTexture( base.eUpscaleFilter, base.eUpscaleScaler, layer->colorspace );
+	layer->producerRelease = commit->producerRelease;
+	layer->contentsReady = commit->done && commit->waitsForAllPlanes;
 	layer->filter = base.filter;
 	if ( layer->tex == commit->vulkanTex )
 	{
@@ -2840,7 +2842,10 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
 
 	if ( wlserver_wl_surface_info *pInfo = get_wl_surface_info( surface ) )
+	{
 		layer->acquirePoint = pInfo->pLastAcquirePoint;
+		layer->producerRelease = pInfo->pChildReleasePoint;
+	}
 
 	if ( layer->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB )
 		layer->ctm = s_scRGB709To2020Matrix;
@@ -2899,6 +2904,8 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	layer->filter = ( flags & PaintWindowFlag::NoFilter ) ? GamescopeUpscaleFilter::LINEAR : frameInfo->eUpscaleFilter;
 
 	layer->tex = lastCommit->GetTexture( layer->filter, frameInfo->eUpscaleScaler, layer->colorspace );
+	layer->producerRelease = lastCommit->producerRelease;
+	layer->contentsReady = lastCommit->done && lastCommit->waitsForAllPlanes;
 
 	WindowTransform_t transform = compute_window_transform( lastCommit, w, scaleW, frameInfo, layer->tex, cursor, flags, fit );
 
@@ -9208,6 +9215,8 @@ static std::optional<uint64_t> MergeBlitsOverOverride( steamcompmgr_win_t *w, co
 	if ( oBlitWait->pTimelineSemaphore )
 		pCmdBuffer->AddDependency( oBlitWait->pTimelineSemaphore, oBlitWait->ulPoint );
 
+	if ( pBase->producerRelease )
+		pCmdBuffer->AddReleasePoint( pBase->producerRelease );
 	pCmdBuffer->copyImage( pBase->vulkanTex, pTarget );
 
 	pixman_region32_t damage;
@@ -9354,6 +9363,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	if ( gamescope::Rc<commit_t> pBase = for_current_surface ? nullptr : NewestOverrideFrame( w ) )
 		oTextureSeqNo = MergeBlitsOverOverride( w, newCommit.get(), pBase.get(), reslistentry );
 	const bool bMerged = oTextureSeqNo.has_value();
+	if ( !bMerged )
+		newCommit->producerRelease = reslistentry.pReleasePoint;
 
 	int fence = -1;
 	global_focus_t *pCurrentFocus = GetCurrentFocus();
@@ -9487,29 +9498,32 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		}
 	}
 
-	if ( gamescope::IBackendFb *pBackendFb = bMerged ? nullptr : newCommit->vulkanTex->GetBackendFb() )
-	{
-		if ( reslistentry.pReleasePoint )
-			pBackendFb->SetReleasePoint( reslistentry.pReleasePoint );
-		else
-			pBackendFb->SetBuffer( buf );
-	}
-
 	if ( eventFd != gamescope::CAcquireTimelinePoint::k_InvalidEvent )
 	{
+		newCommit->waitsForAllPlanes = true;
 		fence = eventFd.first;
 		bKnownReady = eventFd.second;
 	}
 	else if ( oTextureSeqNo )
 	{
+		newCommit->waitsForAllPlanes = true;
 		vulkan_wait( *oTextureSeqNo, true );
 		bKnownReady = true;
+	}
+	else if ( newCommit->pAcquirePoint )
+	{
+		// An explicit producer need not publish its writes to the DMA-BUF.
+		// Discard this commit if its acquire could not be observed.
+		w->receivedDoneCommit = true;
+		return;
 	}
 	else
 	{
 		struct wlr_dmabuf_attributes dmabuf = {0};
 		if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
 		{
+			// Polling fd[0] alone does not establish readiness for other objects.
+			newCommit->waitsForAllPlanes = allDMABUFsEqual( &dmabuf );
 			fence = dup( dmabuf.fd[0] );
 		}
 		else
@@ -9525,11 +9539,18 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 			newCommit->Signal();
 		else if ( !g_ImageWaiter.AddWaitable( newCommit.get() ) )
 		{
-			// A cached framebuffer can retain its release point until recommit.
 			w->receivedDoneCommit = true;
 			// A commit that cannot signal would block later FIFO commits on its surface.
 			return;
 		}
+	}
+
+	if ( gamescope::IBackendFb *pBackendFb = bMerged ? nullptr : newCommit->vulkanTex->GetBackendFb() )
+	{
+		if ( reslistentry.pReleasePoint )
+			pBackendFb->SetReleasePoint( reslistentry.pReleasePoint );
+		else
+			pBackendFb->SetBuffer( buf );
 	}
 
 	w->commit_queue.push_back( std::move(newCommit) );
@@ -9636,12 +9657,14 @@ static void check_new_non_toplevel_res()
 				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
 		}
 
-		if ( import.pReleasePoint )
+		if ( auto pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 		{
-			if ( gamescope::OwningRc<CVulkanTexture> pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
+			if ( auto *pFb = pTex->GetBackendFb() )
 			{
-				if ( gamescope::IBackendFb *pBackendFb = pTex->GetBackendFb() )
-					pBackendFb->SetReleasePoint( import.pReleasePoint );
+				if ( import.pReleasePoint )
+					pFb->SetReleasePoint( import.pReleasePoint );
+				else
+					pFb->SetBuffer( import.buf.get() );
 			}
 		}
 	}
