@@ -304,6 +304,7 @@ struct FrameInfo_t
 	bool allowVRR;
 	// Content identical to the previous present, eg. an adaptive sync idle hold.
 	bool bRepeatFrame;
+	uint64_t ulTimedPaintWake = 0;
 	bool applyOutputColorMgmt; // drm only
 	EOTF outputEncodingEOTF;
 
