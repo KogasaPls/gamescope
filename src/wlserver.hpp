@@ -136,6 +136,7 @@ struct wlserver_t {
 
 		struct wlr_renderer *renderer;
 		struct wlr_compositor *compositor;
+		struct wlr_linux_dmabuf_v1 *linux_dmabuf = nullptr;
 		struct wlr_session *session;
 		struct wlr_seat *seat;
 
@@ -361,6 +362,18 @@ extern LogScope present_timing_log;
 void wlserver_present_timing_report( gamescope::PresentTiming &timing, uint64_t queue_end, uint64_t dequeued, uint64_t pixel_out, uint64_t earliest_present_time, uint64_t earliest_latch_time );
 void wlserver_present_timing_discard( gamescope::PresentTiming &timing );
 void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle, uint64_t refresh_interval );
+
+// Call with wlserver_lock held, on a surface that is alive.
+std::shared_ptr<wlserver_surface_ref> wlserver_surface_get_ref( struct wlr_surface *pSurface );
+
+namespace gamescope
+{
+	struct DmabufFeedbackTranche;
+}
+
+// Offers pSurface the host's scanout tranche for the plane that shows it, or
+// returns it to the default feedback when pScanout is null.
+void wlserver_forward_scanout_feedback( const std::shared_ptr<wlserver_surface_ref> &pSurface, const gamescope::DmabufFeedbackTranche *pScanout );
 
 void wlserver_app_presented( uint32_t app_id, uint64_t frametime_ns );
 
