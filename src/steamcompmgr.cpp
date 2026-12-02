@@ -3234,17 +3234,19 @@ bool ShouldDrawCursor()
 	if ( cv_cursor_composite == 0 )
 		return false;
 
-	if ( g_bForceRelativeMouse )
+	global_focus_t *pFocus = GetCurrentFocus();
+	gamescope::INestedHints *pNestedHints = pFocus ? pFocus->GetNestedHints() : nullptr;
+
+	if ( g_bForceRelativeMouse && ( !pNestedHints || pNestedHints->ForcedGrabIsRelative() ) )
 		return true;
 
-	global_focus_t *pFocus = GetCurrentFocus();
 	if ( !pFocus )
 		return false;
 
-	if ( !pFocus->GetNestedHints() )
+	if ( !pNestedHints )
 		return true;
 
-	return pFocus->GetNestedHints()->ShouldPaintCursor();
+	return pNestedHints->ShouldPaintCursor();
 }
 
 static void ForwardVROverlayTargets()
@@ -11570,7 +11572,8 @@ steamcompmgr_main(int argc, char **argv)
 					pPaintFocus->cursor->UpdatePosition();
 			}
 
-			if ( pPaintFocus->GetNestedHints() && !g_bForceRelativeMouse )
+			if ( pPaintFocus->GetNestedHints() &&
+				!( g_bForceRelativeMouse && pPaintFocus->GetNestedHints()->ForcedGrabIsRelative() ) )
 			{
 				const bool bImageEmpty =
 					( pPaintFocus->cursor && pPaintFocus->cursor->imageEmpty() ) &&
