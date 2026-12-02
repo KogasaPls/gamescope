@@ -11,6 +11,7 @@
 #include "convar.h"
 #include "refresh_rate.h"
 #include "waitable.h"
+#include "dmabuf_feedback_helpers.hpp"
 #include "hdr_client_offer.hpp"
 #include "hdr_metadata_sanitize.hpp"
 #include "Utils/TempFiles.h"
@@ -243,6 +244,88 @@ namespace gamescope
         bool operator !=( const WaylandPlaneColorState &other ) const = default;
     };
 
+    // Turns the events of one zwp_linux_dmabuf_feedback_v1 object into
+    // tranches, one batch per done event.
+    class CWaylandDmabufFeedback : public NonCopyable
+    {
+    public:
+        using DoneCallback = std::function<void( std::vector<DmabufFeedbackTranche> )>;
+
+        CWaylandDmabufFeedback( zwp_linux_dmabuf_feedback_v1 *pFeedback, DoneCallback fnDone )
+            : m_pFeedback{ pFeedback }
+            , m_fnDone{ std::move( fnDone ) }
+        {
+            zwp_linux_dmabuf_feedback_v1_add_listener( m_pFeedback, &s_Listener, this );
+        }
+
+        ~CWaylandDmabufFeedback()
+        {
+            zwp_linux_dmabuf_feedback_v1_destroy( m_pFeedback );
+        }
+
+    private:
+        void Wayland_Done( zwp_linux_dmabuf_feedback_v1 *pFeedback )
+        {
+            m_fnDone( m_Builder.Done() );
+        }
+
+        void Wayland_FormatTable( zwp_linux_dmabuf_feedback_v1 *pFeedback, int32_t nFd, uint32_t uSize )
+        {
+            void *pTable = mmap( nullptr, uSize, PROT_READ, MAP_PRIVATE, nFd, 0 );
+            close( nFd );
+            if ( pTable == MAP_FAILED )
+            {
+                xdg_log.errorf_errno( "Failed to map the host's dmabuf format table" );
+                m_Builder.SetFormatTable( nullptr, 0 );
+                return;
+            }
+
+            m_Builder.SetFormatTable( pTable, uSize );
+            munmap( pTable, uSize );
+        }
+
+        void Wayland_TrancheDone( zwp_linux_dmabuf_feedback_v1 *pFeedback )
+        {
+            m_Builder.EndTranche();
+        }
+
+        void Wayland_TrancheTargetDevice( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pDevice )
+        {
+            dev_t device = 0;
+            if ( pDevice->size >= sizeof( device ) )
+                memcpy( &device, pDevice->data, sizeof( device ) );
+            m_Builder.SetTrancheTargetDevice( device );
+        }
+
+        void Wayland_TrancheFormats( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pIndices )
+        {
+            m_Builder.AddTrancheFormats( std::span<const uint16_t>{ static_cast<const uint16_t *>( pIndices->data ), pIndices->size / sizeof( uint16_t ) } );
+        }
+
+        void Wayland_TrancheFlags( zwp_linux_dmabuf_feedback_v1 *pFeedback, uint32_t uFlags )
+        {
+            m_Builder.SetTrancheFlags( uFlags );
+        }
+
+        static const zwp_linux_dmabuf_feedback_v1_listener s_Listener;
+
+        zwp_linux_dmabuf_feedback_v1 *m_pFeedback = nullptr;
+        DoneCallback m_fnDone;
+        CDmabufFeedbackBuilder m_Builder;
+    };
+    const zwp_linux_dmabuf_feedback_v1_listener CWaylandDmabufFeedback::s_Listener =
+    {
+        .done                  = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_Done ),
+        .format_table          = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_FormatTable ),
+        .main_device           = WAYLAND_NULL(),
+        .tranche_done          = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_TrancheDone ),
+        .tranche_target_device = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_TrancheTargetDevice ),
+        .tranche_formats       = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_TrancheFormats ),
+        .tranche_flags         = WAYLAND_USERDATA_TO_THIS( CWaylandDmabufFeedback, Wayland_TrancheFlags ),
+    };
+
+    using ScanoutTrancheForwarder = CScanoutTrancheForwarder<std::shared_ptr<wlserver_surface_ref>>;
+
     class CWaylandPlane
     {
     public:
@@ -256,7 +339,10 @@ namespace gamescope
         uint32_t GetScale() const;
 
         void Present( std::optional<WaylandPlaneState> oState );
-        void Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport );
+        // If the layer places a client surface's buffer on the plane, stores
+        // the surface and the host's scanout tranche for the plane in
+        // *pScanoutPlane.
+        void Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane = nullptr );
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
         void Commit();
@@ -345,6 +431,9 @@ namespace gamescope
         wp_color_management_surface_v1 *m_pWPColorManagedSurface = nullptr;
         wp_color_management_surface_feedback_v1 *m_pWPColorManagedSurfaceFeedback = nullptr;
         wp_fractional_scale_v1 *m_pFractionalScale = nullptr;
+        std::unique_ptr<CWaylandDmabufFeedback> m_pDmabufFeedback;
+        // The host's scanout tranche for this surface, from its latest feedback.
+        std::optional<DmabufFeedbackTranche> m_oHostScanoutTranche;
         bool m_bTearingHintAsync = false;
         wp_tearing_control_v1 *m_pTearingControl = nullptr;
         wp_content_type_v1 *m_pContentType = nullptr;
@@ -560,6 +649,7 @@ namespace gamescope
 
         // One backing plane plus every layer steamcompmgr can hand us.
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
+        ScanoutTrancheForwarder m_ScanoutTranches;
         bool m_bVisible = true;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
 
@@ -862,6 +952,7 @@ namespace gamescope
         wp_single_pixel_buffer_manager_v1 *GetSinglePixelBufferManager() const { return m_pSinglePixelBufferManager; }
         wl_subcompositor *GetSubcompositor() const { return m_pSubcompositor; }
         zwp_linux_dmabuf_v1 *GetLinuxDmabuf() const { return m_pLinuxDmabuf; }
+        bool SupportsDmabufFeedback() const { return m_pLinuxDmabuf && zwp_linux_dmabuf_v1_get_version( m_pLinuxDmabuf ) >= ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK_SINCE_VERSION; }
         xdg_wm_base *GetXDGWMBase() const { return m_pXdgWmBase; }
         wp_viewporter *GetViewporter() const { return m_pViewporter; }
         wp_presentation *GetPresentation() const { return m_pPresentation; }
@@ -935,6 +1026,7 @@ namespace gamescope
         static const wl_registry_listener s_RegistryListener;
 
         void Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo );
+        void OnDefaultDmabufFeedback( std::vector<DmabufFeedbackTranche> tranches );
 
         void Wayland_Output_Geometry( wl_output *pOutput, int32_t nX, int32_t nY, int32_t nPhysicalWidth, int32_t nPhysicalHeight, int32_t nSubpixel, const char *pMake, const char *pModel, int32_t nTransform );
         void Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh );
@@ -986,6 +1078,8 @@ namespace gamescope
         wp_single_pixel_buffer_manager_v1 *m_pSinglePixelBufferManager = nullptr;
         wl_subcompositor *m_pSubcompositor = nullptr;
         zwp_linux_dmabuf_v1 *m_pLinuxDmabuf = nullptr;
+        // Lives through the startup roundtrips only.
+        std::unique_ptr<CWaylandDmabufFeedback> m_pDefaultDmabufFeedback;
         xdg_wm_base *m_pXdgWmBase = nullptr;
         wp_viewporter *m_pViewporter = nullptr;
 		wl_region *m_pEmptyRegion = nullptr;
@@ -1434,8 +1528,12 @@ namespace gamescope
                         } );
                 }
 
+                ScanoutTrancheForwarder::Plane scanoutPlanes[std::size( m_Planes )];
                 for ( int i = 0; uCurrentPlane < std::size( m_Planes ); i++ )
-                    m_Planes[uCurrentPlane++].Present( i < pFrameInfo->layers.count() ? &pFrameInfo->layers.get( i ) : nullptr, frameViewport );
+                    m_Planes[uCurrentPlane++].Present( i < pFrameInfo->layers.count() ? &pFrameInfo->layers.get( i ) : nullptr, frameViewport, &scanoutPlanes[i] );
+
+                for ( const ScanoutTrancheForwarder::Offer &offer : m_ScanoutTranches.Forward( scanoutPlanes ) )
+                    wlserver_forward_scanout_feedback( offer.surface, offer.oTranche ? &*offer.oTranche : nullptr );
             }
             else
             {
@@ -1716,6 +1814,8 @@ namespace gamescope
             wp_fractional_scale_v1_destroy( m_pFractionalScale );
         m_pFractionalScale = nullptr;
 
+        m_pDmabufFeedback = nullptr;
+
         if ( m_pWPColorManagedSurface )
             wp_color_management_surface_v1_destroy( m_pWPColorManagedSurface );
         m_pWPColorManagedSurface = nullptr;
@@ -1769,6 +1869,13 @@ namespace gamescope
         {
             m_pFractionalScale = wp_fractional_scale_manager_v1_get_fractional_scale( m_pBackend->GetFractionalScaleManager(), m_pSurface );
             wp_fractional_scale_v1_add_listener( m_pFractionalScale, &s_FractionalScaleListener, this );
+        }
+
+        if ( m_pBackend->SupportsDmabufFeedback() )
+        {
+            m_pDmabufFeedback = std::make_unique<CWaylandDmabufFeedback>(
+                zwp_linux_dmabuf_v1_get_surface_feedback( m_pBackend->GetLinuxDmabuf(), m_pSurface ),
+                [this]( std::vector<DmabufFeedbackTranche> tranches ) { m_oHostScanoutTranche = FindScanoutTranche( tranches ); } );
         }
 
         if ( !pParent && m_pBackend->GetTearingControlManager() )
@@ -2112,7 +2219,7 @@ namespace gamescope
         return libdecor_frame_get_xdg_toplevel( m_pFrame );
     }
 
-    void CWaylandPlane::Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport )
+    void CWaylandPlane::Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane )
     {
         IBackendFb *pBackendFb = pLayer && pLayer->tex != nullptr ? pLayer->tex->GetBackendFb() : nullptr;
         CWaylandFb *pWaylandFb = pBackendFb ? static_cast<CWaylandFb*>( pBackendFb->EnsureImported() ) : nullptr;
@@ -2148,6 +2255,9 @@ namespace gamescope
                 oState->pBuffer = pWaylandFb->GetHostBuffer();
             }
         }
+
+        if ( pScanoutPlane && oState && pLayer->surface )
+            *pScanoutPlane = { pLayer->surface, m_oHostScanoutTranche ? &*m_oHostScanoutTranche : nullptr };
 
         Present( std::move( oState ) );
     }
@@ -2537,6 +2647,7 @@ namespace gamescope
 
         // Grab stuff from any extra bindings/listeners we set up, eg. format/modifiers.
         wl_display_roundtrip( m_pDisplay );
+        m_pDefaultDmabufFeedback = nullptr;
 
         wl_registry_destroy( pRegistry );
         pRegistry = nullptr;
@@ -3121,13 +3232,21 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, zwp_linux_dmabuf_v1_interface.name ) && uVersion >= 3 )
         {
-            m_pLinuxDmabuf = (zwp_linux_dmabuf_v1 *)wl_registry_bind( pRegistry, uName, &zwp_linux_dmabuf_v1_interface, 3u );
+            m_pLinuxDmabuf = (zwp_linux_dmabuf_v1 *)wl_registry_bind( pRegistry, uName, &zwp_linux_dmabuf_v1_interface, std::min( uVersion, 4u ) );
             static constexpr zwp_linux_dmabuf_v1_listener s_Listener =
             {
                 .format   = WAYLAND_NULL(), // Formats are also advertised by the modifier event, ignore them here.
                 .modifier = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Modifier ),
             };
             zwp_linux_dmabuf_v1_add_listener( m_pLinuxDmabuf, &s_Listener, this );
+
+            // From version 4 the host sends no modifier events, only feedback.
+            if ( SupportsDmabufFeedback() )
+            {
+                m_pDefaultDmabufFeedback = std::make_unique<CWaylandDmabufFeedback>(
+                    zwp_linux_dmabuf_v1_get_default_feedback( m_pLinuxDmabuf ),
+                    [this]( std::vector<DmabufFeedbackTranche> tranches ) { OnDefaultDmabufFeedback( std::move( tranches ) ); } );
+            }
         }
         else if ( !strcmp( pInterface, wp_viewporter_interface.name ) )
         {
@@ -3220,6 +3339,23 @@ namespace gamescope
             m_bCanUseModifiers = true;
 
         m_FormatModifiers[uFormat].emplace_back( ulModifier );
+    }
+
+    // The formats are read once at startup, as the modifier events of version 3
+    // were; the object is gone before any later batch could arrive.
+    void CWaylandBackend::OnDefaultDmabufFeedback( std::vector<DmabufFeedbackTranche> tranches )
+    {
+        for ( const DmabufFeedbackTranche &tranche : tranches )
+        {
+            for ( const DmabufFormatModifier &format : tranche.formats )
+            {
+                const std::vector<uint64_t> &modifiers = m_FormatModifiers[ format.uFormat ];
+                if ( std::ranges::find( modifiers, format.ulModifier ) != modifiers.end() )
+                    continue;
+
+                Wayland_Modifier( m_pLinuxDmabuf, format.uFormat, uint32_t( format.ulModifier >> 32 ), uint32_t( format.ulModifier ) );
+            }
+        }
     }
 
     // Output
