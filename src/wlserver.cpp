@@ -1,6 +1,7 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
 
+#include <algorithm>
 #include <assert.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -40,6 +41,7 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_drm.h>
+#include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/util/log.h>
 #include <wlr/xwayland/server.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -60,6 +62,7 @@
 
 #include "wlserver.hpp"
 #include "wlserver_cursor_helpers.hpp"
+#include "dmabuf_feedback_helpers.hpp"
 #include "hdmi.h"
 #include "main.hpp"
 #include "steamcompmgr.hpp"
@@ -770,6 +773,8 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, destroy );
+	if ( surf->pRef )
+		surf->pRef->pSurface = nullptr;
 	if (surf->x11_surface)
 	{
 		wlserver_x11_surface_info *x11_surface = surf->x11_surface;
@@ -1955,6 +1960,78 @@ void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle
 	}
 }
 
+std::shared_ptr<wlserver_surface_ref> wlserver_surface_get_ref( struct wlr_surface *pSurface )
+{
+	wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
+	if ( !pInfo )
+		return nullptr;
+
+	if ( !pInfo->pRef )
+		pInfo->pRef = std::make_shared<wlserver_surface_ref>( pSurface );
+
+	return pInfo->pRef;
+}
+
+// The scanout tranche comes first, limited to what Gamescope can also sample,
+// since it composites the same buffers when the host cannot scan them out.
+static void wlserver_set_surface_scanout_feedback( struct wlr_surface *pSurface, const gamescope::DmabufFeedbackTranche *pScanout )
+{
+	if ( !wlserver.wlr.linux_dmabuf )
+		return;
+
+	struct wlr_drm_format_set scanoutFormats = {};
+	const struct wlr_drm_format_set *pSampled = wlr_renderer_get_texture_formats( wlserver.wlr.renderer, WLR_BUFFER_CAP_DMABUF );
+	if ( pScanout && pSampled )
+	{
+		for ( const gamescope::DmabufFormatModifier &format : pScanout->formats )
+		{
+			if ( wlr_drm_format_set_has( pSampled, format.uFormat, format.ulModifier ) )
+				wlr_drm_format_set_add( &scanoutFormats, format.uFormat, format.ulModifier );
+		}
+	}
+
+	if ( scanoutFormats.len == 0 )
+	{
+		wlr_linux_dmabuf_v1_set_surface_feedback( wlserver.wlr.linux_dmabuf, pSurface, nullptr );
+		return;
+	}
+
+	struct wlr_linux_dmabuf_feedback_v1 feedback = {};
+	const struct wlr_linux_dmabuf_feedback_v1_init_options options = { .main_renderer = wlserver.wlr.renderer };
+	struct wlr_linux_dmabuf_feedback_v1_tranche *pTranche = nullptr;
+	if ( wlr_linux_dmabuf_feedback_v1_init_with_options( &feedback, &options ) )
+		pTranche = wlr_linux_dmabuf_feedback_add_tranche( &feedback );
+
+	if ( !pTranche )
+	{
+		wlr_drm_format_set_finish( &scanoutFormats );
+		wlr_linux_dmabuf_feedback_v1_finish( &feedback );
+		wlr_linux_dmabuf_v1_set_surface_feedback( wlserver.wlr.linux_dmabuf, pSurface, nullptr );
+		return;
+	}
+
+	pTranche->target_device = pScanout->targetDevice;
+	pTranche->flags = gamescope::k_uDmabufTrancheFlagScanout;
+	pTranche->formats = scanoutFormats;
+
+	auto *pTranches = static_cast<struct wlr_linux_dmabuf_feedback_v1_tranche *>( feedback.tranches.data );
+	const size_t uTrancheCount = feedback.tranches.size / sizeof( *pTranches );
+	std::rotate( pTranches, pTranches + uTrancheCount - 1, pTranches + uTrancheCount );
+
+	wlr_linux_dmabuf_v1_set_surface_feedback( wlserver.wlr.linux_dmabuf, pSurface, &feedback );
+	wlr_linux_dmabuf_feedback_v1_finish( &feedback );
+}
+
+void wlserver_forward_scanout_feedback( const std::shared_ptr<wlserver_surface_ref> &pSurface, const gamescope::DmabufFeedbackTranche *pScanout )
+{
+	wlserver_lock();
+
+	if ( pSurface->pSurface )
+		wlserver_set_surface_scanout_feedback( pSurface->pSurface, pScanout );
+
+	wlserver_unlock();
+}
+
 ///////////////////////
 
 #if HAVE_SESSION
@@ -2871,7 +2948,11 @@ bool wlserver_init( void ) {
 
 	wlserver.wlr.renderer = vulkan_renderer_create();
 
-	wlr_renderer_init_wl_display(wlserver.wlr.renderer, wlserver.display);
+	// wlr_renderer_init_wl_display without dropping the linux-dmabuf global,
+	// which per-surface feedback needs.
+	wlr_renderer_init_wl_shm(wlserver.wlr.renderer, wlserver.display);
+	if ( wlr_renderer_get_texture_formats( wlserver.wlr.renderer, WLR_BUFFER_CAP_DMABUF ) && wlr_renderer_get_drm_fd( wlserver.wlr.renderer ) >= 0 )
+		wlserver.wlr.linux_dmabuf = wlr_linux_dmabuf_v1_create_with_renderer( wlserver.display, 4, wlserver.wlr.renderer );
 
 	wlserver.wlr.compositor = wlr_compositor_create(wlserver.display, 5, wlserver.wlr.renderer);
 

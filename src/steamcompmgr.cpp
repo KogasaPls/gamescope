@@ -2820,6 +2820,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 		return;
 
 	layer->tex = pTex;
+	layer->surface = wlserver_surface_get_ref( surface );
 	layer->filter = parentLayer->filter;
 
 	if ( pTex->isYcbcr() )
@@ -2995,6 +2996,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		if ( rootSurface )
 		{
 			wlserver_lock();
+			layer->surface = wlserver_surface_get_ref( rootSurface );
 			if ( w->type != steamcompmgr_win_type_t::XDG || rootSurface == w->main_surface() )
 			{
 				static bool s_bWarnedAboutBelowSubsurfaces = false;
