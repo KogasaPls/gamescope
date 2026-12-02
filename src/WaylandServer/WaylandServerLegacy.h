@@ -65,6 +65,13 @@ struct wlserver_surface_ref
 	struct wlr_surface *pSurface = nullptr;
 };
 
+// wlroots moves this pair with the buffer through synchronized child commits.
+struct wlserver_buffer_sync
+{
+	std::shared_ptr<gamescope::CAcquireTimelinePoint> acquire;
+	std::shared_ptr<gamescope::CReleaseTimelinePoint> release;
+};
+
 struct wlserver_wl_surface_info
 {
 	wlserver_x11_surface_info *x11_surface = nullptr;
@@ -72,7 +79,14 @@ struct wlserver_wl_surface_info
 
 	gamescope::WaylandServer::CLinuxDrmSyncobjSurface *pSyncobjSurface = nullptr;
 
-	std::shared_ptr<gamescope::CAcquireTimelinePoint> pLastAcquirePoint = {};
+	struct wlr_surface_synced syncState{};
+	struct wl_listener syncCommit;
+	wlserver_buffer_sync *pendingSync = nullptr;
+	wlserver_buffer_sync *appliedSync = nullptr;
+
+	std::shared_ptr<gamescope::CAcquireTimelinePoint> pLastAcquirePoint;
+	std::weak_ptr<gamescope::CReleaseTimelinePoint> lastReleasePoint;
+	std::shared_ptr<gamescope::CReleaseTimelinePoint> pChildReleasePoint;
 
 	struct wlr_surface *wlr = nullptr;
 	struct wl_listener commit;
