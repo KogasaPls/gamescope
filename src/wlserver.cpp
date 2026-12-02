@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <xf86drm.h>
 #include <sys/eventfd.h>
+#include <cinttypes>
 
 #include <linux/input-event-codes.h>
 
@@ -152,6 +153,14 @@ static std::shared_ptr<gamescope::PresentTimingRoute> present_timing_route( stru
 	return route != s_PresentTimingRoutes.end() ? route->second : nullptr;
 }
 
+// Only the guest server thread writes this file. pending.seq follows the
+// submitted state through the wlroots cache and becomes current.seq on apply.
+static std::unique_ptr<FILE, decltype( []( FILE *f ) { fclose( f ); } )> s_GuestFrameLog;
+static uint64_t guest_frame_id( uint32_t surface, uint32_t seq )
+{
+	return uint64_t( surface ) << 32 | seq;
+}
+
 ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, wlserver_buffer_sync sync )
 {
 	auto wl_surf = get_wl_surface_info( surf );
@@ -220,7 +229,8 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	auto *surface = get_wl_surface_info( wlr_surface );
 	std::unique_ptr<wlserver_buffer_sync> attachment{ std::exchange( surface->appliedSync, nullptr ) };
-	if ( wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER )
+	const bool attached = wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER;
+	if ( attached )
 	{
 		surface->pLastAcquirePoint = attachment ? attachment->acquire : nullptr;
 		surface->lastReleasePoint = attachment ? attachment->release : nullptr;
@@ -267,6 +277,9 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
 
 	ResListEntry_t entry = PrepareCommit( wlr_surface, buf, { surface->pLastAcquirePoint, surface->lastReleasePoint.lock() } );
+
+	if ( surface->frameLogSurface && attached )
+		entry.guestFrameId = guest_frame_id( surface->frameLogSurface, wlr_surface->current.seq );
 
 	if (wlserver_x11_surface_info)
 	{
@@ -728,6 +741,15 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
 	return reinterpret_cast<wlserver_wl_surface_info *>(wlr_surf->data);
 }
 
+static void log_guest_buffer_commit( wl_listener *listener, void * )
+{
+	wlserver_wl_surface_info *info = wl_container_of( listener, info, frameLogCommit );
+	const auto &state = info->wlr->pending;
+	if ( ( state.committed & WLR_SURFACE_STATE_BUFFER ) && state.buffer )
+		fprintf( s_GuestFrameLog.get(), "%u,%" PRIu64 ",%" PRIu64 "\n", info->frameLogSurface,
+			guest_frame_id( info->frameLogSurface, state.seq ), get_time_in_nanos() );
+}
+
 static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, commit );
@@ -883,6 +905,8 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		wl_resource_set_user_data( pSwapchain, nullptr );
 	}
 
+	if ( surf->frameLogSurface )
+		wl_list_remove( &surf->frameLogCommit.link );
 	wl_list_remove( &surf->commit.link );
 	wl_list_remove( &surf->destroy.link );
 
@@ -896,6 +920,13 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 
 	wlserver_wl_surface_info *wl_surface_info = new wlserver_wl_surface_info;
 	wl_surface_info->wlr = wlr_surf;
+	static uint32_t nextSurface = 1;
+	if ( s_GuestFrameLog && nextSurface )
+	{
+		wl_surface_info->frameLogSurface = nextSurface++;
+		wl_surface_info->frameLogCommit.notify = log_guest_buffer_commit;
+		wl_signal_add( &wlr_surf->events.client_commit, &wl_surface_info->frameLogCommit );
+	}
 
 	wl_surface_info->destroy.notify = handle_wl_surface_destroy;
 	wl_signal_add( &wlr_surf->events.destroy, &wl_surface_info->destroy );
@@ -2907,6 +2938,17 @@ static void wlserver_handle_request_set_selection( struct wl_listener *pListener
 }
 
 bool wlserver_init( void ) {
+	if ( const char *path = getenv( "GAMESCOPE_GUEST_FRAME_LOG" ); path && path[0] )
+	{
+		s_GuestFrameLog.reset( fopen( path, "wex" ) );
+		if ( s_GuestFrameLog )
+		{
+			setvbuf( s_GuestFrameLog.get(), nullptr, _IOLBF, 0 );
+			fputs( "surface,guest_frame_id,received_ns\n", s_GuestFrameLog.get() );
+		}
+		else
+			wl_log.errorf_errno( "Failed to create guest frame log at %s", path );
+	}
 	assert( wlserver.display != nullptr );
 
 	wl_list_init(&pending_surfaces);
