@@ -196,9 +196,12 @@ struct wlserver_t {
 		return mouse_constraint.load( std::memory_order_relaxed ) != nullptr;
 	}
 
-	uint64_t ulLastMovedCursorTime = 0;
-	bool bCursorHidden = true;
-	bool bCursorHasImage = true;
+	std::atomic<uint64_t> ulLastMovedCursorTime = 0;
+	std::atomic<bool> bCursorHidden = true;
+	std::atomic<bool> bCursorHasImage = true;
+	std::atomic<bool> cursor_motion = false;
+	// Registered, called and cleared on the Wayland command thread.
+	std::function<void()> sync_host_cursor;
 	
 	bool button_held[ WLSERVER_BUTTON_COUNT ];
 	std::set <uint32_t> touch_down_ids;
@@ -336,6 +339,8 @@ void wlserver_pointer_left();
 void wlserver_mousewheel( double x, double y, uint32_t time );
 bool wlserver_input_held();
 void wlserver_drag_anchor_move( struct wlr_surface *surface, int x, int y, int base_x, int base_y );
+std::pair<double, double> wlserver_cursor_position();
+std::optional<std::pair<double, double>> wlserver_cursor_output_position();
 
 void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool bAlwaysWarpCursor = false, gamescope::IBackendConnector* connector = nullptr );
 void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamescope::IBackendConnector* connector = nullptr );
