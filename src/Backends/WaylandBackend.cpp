@@ -1,3 +1,4 @@
+#include "Utils/PresentTiming.h"
 #include "backend.h"
 #include "wayland_scale_helpers.hpp"
 #include "rendervulkan.hpp"
@@ -16,6 +17,7 @@
 #include "Utils/TempFiles.h"
 #include "window_icon.hpp"
 #include "HostXTestInput.hpp"
+#include "nested_content_plane.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -269,8 +271,7 @@ namespace gamescope
         xdg_toplevel *GetXdgToplevel() const;
 
         std::optional<WaylandPlaneState> GetCurrentState() { std::unique_lock lock( m_PlaneStateLock ); return m_oCurrentPlaneState; }
-
-        void UpdateVRRRefreshRate();
+        const std::vector<wl_output *> &GetOutputs() const { return m_pOutputs; }
 
         void SetTearingHint( bool bAsync )
         {
@@ -293,11 +294,6 @@ namespace gamescope
         void LibDecor_Frame_Commit( libdecor_frame *pFrame );
         void LibDecor_Frame_DismissPopup( libdecor_frame *pFrame, const char *pSeatName );
         static libdecor_frame_interface s_LibDecorFrameInterface;
-
-        void Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput );
-        void Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefresh, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags );
-        void Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback );
-        static const wp_presentation_feedback_listener s_PresentationFeedbackListener;
 
         void Wayland_FrogColorManagedSurface_PreferredMetadata(
             frog_color_managed_surface *pFrogSurface,
@@ -364,9 +360,6 @@ namespace gamescope
         float m_flPreviousSaturationScale = 1.0f;
         wp_image_description_v1 *m_pCurrentImageDescription = nullptr;
 
-        static constexpr size_t k_uMaxPendingFeedbacks = 64;
-        std::vector<struct wp_presentation_feedback *> m_PendingFeedbacks;
-
         std::mutex m_PlaneStateLock;
         std::optional<WaylandPlaneState> m_oCurrentPlaneState;
     };
@@ -384,12 +377,6 @@ namespace gamescope
         .close         = LIBDECOR_USERDATA_TO_THIS( CWaylandPlane, LibDecor_Frame_Close ),
         .commit        = LIBDECOR_USERDATA_TO_THIS( CWaylandPlane, LibDecor_Frame_Commit ),
         .dismiss_popup = LIBDECOR_USERDATA_TO_THIS( CWaylandPlane, LibDecor_Frame_DismissPopup ),
-    };
-    const wp_presentation_feedback_listener CWaylandPlane::s_PresentationFeedbackListener =
-    {
-        .sync_output = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_PresentationFeedback_SyncOutput ),
-        .presented   = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_PresentationFeedback_Presented ),
-        .discarded   = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_PresentationFeedback_Discarded ),
     };
     const frog_color_managed_surface_listener CWaylandPlane::s_FrogColorManagedSurfaceListener =
     {
@@ -567,12 +554,29 @@ namespace gamescope
 
         bool m_bHostCompositorIsCurrentlyVRR = false;
 
+        void UpdateVRRRefreshRate();
+        uint32_t m_uContentPlane = 0;
+
+        void RequestPresentationFeedback( uint32_t uContentPlane );
+        void Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput );
+        void Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefresh, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags );
+        void Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback );
+        static const wp_presentation_feedback_listener s_PresentationFeedbackListener;
+        static constexpr size_t k_uMaxPendingFeedbacks = 64;
+        std::vector<struct wp_presentation_feedback *> m_PendingFeedbacks;
+
         void UpdateViewport( const FrameInfo_t *pFrameInfo );
         app_viewport::Rect m_Viewport;
         bool m_bCroppingOutput = false;
         bool m_bHostDictated = false;
         app_viewport::Rect m_FloatingOutput;
         app_viewport::Rect m_FloatingViewport;
+    };
+    const wp_presentation_feedback_listener CWaylandConnector::s_PresentationFeedbackListener =
+    {
+        .sync_output = WAYLAND_USERDATA_TO_THIS( CWaylandConnector, Wayland_PresentationFeedback_SyncOutput ),
+        .presented   = WAYLAND_USERDATA_TO_THIS( CWaylandConnector, Wayland_PresentationFeedback_Presented ),
+        .discarded   = WAYLAND_USERDATA_TO_THIS( CWaylandConnector, Wayland_PresentationFeedback_Discarded ),
     };
 
     class CWaylandFb final : public CBaseBackendFb
@@ -1019,6 +1023,7 @@ namespace gamescope
         OwningRc<CVulkanTexture> m_pBlackTexture;
         std::vector<CWaylandFb *> m_HostHeldFbs;
         wp_presentation *m_pPresentation = nullptr;
+        clockid_t m_nPresentationClock = -1;
         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
         wp_color_manager_v1 *m_pWPColorManager = nullptr;
         wl_event_queue *m_pImageDescriptionQueue = nullptr;
@@ -1245,6 +1250,10 @@ namespace gamescope
     {
         std::unique_lock dispatchLock = m_pBackend->LockInputDispatch();
         m_pBackend->OnConnectorDestroyed( this );
+        // Destroying the proxy also drops any event libwayland has queued for
+        // it, so no callback can reach this connector after here.
+        for ( struct wp_presentation_feedback *pFeedback : m_PendingFeedbacks )
+            wp_presentation_feedback_destroy( pFeedback );
         for ( CWaylandPlane &plane : m_Planes )
             plane.Shutdown();
     }
@@ -1390,6 +1399,7 @@ namespace gamescope
         const app_viewport::Rect frameViewport = GetViewport();
 
         bool bNeedsFullComposite = false;
+        bool bNeedsBacking = true;
 
         if ( !m_bVisible )
         {
@@ -1434,7 +1444,6 @@ namespace gamescope
 
             if ( !bNeedsFullComposite )
             {
-                bool bNeedsBacking = true;
                 if ( pFrameInfo->layers.count() >= 1 )
                 {
                     const auto &layer = pFrameInfo->layers.get( 0 );
@@ -1503,6 +1512,8 @@ namespace gamescope
             }
         }
 
+        RequestPresentationFeedback( NestedContentPlane( m_bVisible, bNeedsFullComposite, bNeedsBacking, m_Planes[1].GetCurrentState().has_value() ) );
+
         for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
             m_Planes[i].Commit();
 
@@ -1514,6 +1525,27 @@ namespace gamescope
         m_pBackend->PollState();
 
         return 0;
+    }
+
+    void CWaylandConnector::RequestPresentationFeedback( uint32_t uContentPlane )
+    {
+        m_uContentPlane = uContentPlane;
+        struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_Planes[m_uContentPlane].GetSurface() );
+        wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
+        m_PendingFeedbacks.push_back( pFeedback );
+
+        if ( m_PendingFeedbacks.size() > k_uMaxPendingFeedbacks )
+        {
+            static bool s_bWarnedPendingFeedbacks = false;
+            if ( !s_bWarnedPendingFeedbacks )
+            {
+                s_bWarnedPendingFeedbacks = true;
+                xdg_log.errorf( "More than %zu presentation feedbacks are outstanding. Dropping the oldest.", k_uMaxPendingFeedbacks );
+            }
+
+            wp_presentation_feedback_destroy( m_PendingFeedbacks.front() );
+            m_PendingFeedbacks.erase( m_PendingFeedbacks.begin() );
+        }
     }
 
     GamescopeScreenType CWaylandConnector::GetScreenType() const
@@ -1730,12 +1762,6 @@ namespace gamescope
         m_bNeedsDecorCommit = false;
         m_oCurrentPlaneState = std::nullopt;
 
-        // Destroying the proxy also drops any event libwayland has queued for
-        // it, so no callback can reach this plane after here.
-        for ( struct wp_presentation_feedback *pFeedback : m_PendingFeedbacks )
-            wp_presentation_feedback_destroy( pFeedback );
-        m_PendingFeedbacks.clear();
-
         if ( m_pFrame )
             libdecor_frame_unref( m_pFrame ); // Ew.
         m_pFrame = nullptr;
@@ -1869,26 +1895,6 @@ namespace gamescope
         if ( oState )
         {
             assert( oState->pBuffer );
-
-            if ( m_pFrame )
-            {
-                struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_pSurface );
-                wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
-                m_PendingFeedbacks.push_back( pFeedback );
-
-                if ( m_PendingFeedbacks.size() > k_uMaxPendingFeedbacks )
-                {
-                    static bool s_bWarnedPendingFeedbacks = false;
-                    if ( !s_bWarnedPendingFeedbacks )
-                    {
-                        s_bWarnedPendingFeedbacks = true;
-                        xdg_log.errorf( "More than %zu presentation feedbacks are outstanding. Dropping the oldest.", k_uMaxPendingFeedbacks );
-                    }
-
-                    wp_presentation_feedback_destroy( m_PendingFeedbacks.front() );
-                    m_PendingFeedbacks.erase( m_PendingFeedbacks.begin() );
-                }
-            }
 
             if ( m_pWPColorManagedSurface )
             {
@@ -2193,19 +2199,17 @@ namespace gamescope
         Present( std::move( oState ) );
     }
 
-    void CWaylandPlane::UpdateVRRRefreshRate()
+    void CWaylandConnector::UpdateVRRRefreshRate()
     {
-        if ( m_pParent )
+        if ( !HostCompositorIsCurrentlyVRR() )
             return;
 
-        if ( !m_pConnector->HostCompositorIsCurrentlyVRR() )
-            return;
-
-        if ( m_pOutputs.empty() )
+        const std::vector<wl_output *> &pOutputs = m_Planes[m_uContentPlane].GetOutputs().empty() ? m_Planes[0].GetOutputs() : m_Planes[m_uContentPlane].GetOutputs();
+        if ( pOutputs.empty() )
             return;
 
         int32_t nLargestRefreshRateMhz = 0;
-        for ( wl_output *pOutput : m_pOutputs )
+        for ( wl_output *pOutput : pOutputs )
         {
             WaylandOutputInfo *pOutputInfo = m_pBackend->GetOutputInfo( pOutput );
             if ( !pOutputInfo )
@@ -2224,21 +2228,15 @@ namespace gamescope
 
     void CWaylandPlane::Wayland_Surface_Enter( wl_surface *pSurface, wl_output *pOutput )
     {
-		if ( !IsGamescopeToplevel( pSurface ) )
-			return;
-
         m_pOutputs.emplace_back( pOutput );
 
-        UpdateVRRRefreshRate();
+        m_pConnector->UpdateVRRRefreshRate();
     }
     void CWaylandPlane::Wayland_Surface_Leave( wl_surface *pSurface, wl_output *pOutput )
     {
-		if ( !IsGamescopeToplevel( pSurface ) )
-			return;
-
         std::erase( m_pOutputs, pOutput );
 
-        UpdateVRRRefreshRate();
+        m_pConnector->UpdateVRRRefreshRate();
     }
 
     void CWaylandPlane::LibDecor_Frame_Configure( libdecor_frame *pFrame, libdecor_configuration *pConfiguration )
@@ -2285,10 +2283,10 @@ namespace gamescope
     {
     }
 
-    void CWaylandPlane::Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput )
+    void CWaylandConnector::Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput )
     {
     }
-    void CWaylandPlane::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
+    void CWaylandConnector::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
     {
         uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
                           ( uint64_t( uTVNSec ) );
@@ -2302,23 +2300,23 @@ namespace gamescope
                 g_nOutputRefresh = nRefresh;
             }
 
-            m_pConnector->SetHostCompositorIsCurrentlyVRR( false );
+            SetHostCompositorIsCurrentlyVRR( false );
         }
         else
         {
-            m_pConnector->SetHostCompositorIsCurrentlyVRR( true );
+            SetHostCompositorIsCurrentlyVRR( true );
 
             UpdateVRRRefreshRate();
         }
 
-        GetVBlankTimer().MarkVBlank( ulTime, true );
+        GetVBlankTimer().MarkVBlank( MonotonicFeedbackTime( m_pBackend->m_nPresentationClock, ulTime, get_time_in_nanos() ), true );
         std::erase( m_PendingFeedbacks, pFeedback );
         wp_presentation_feedback_destroy( pFeedback );
 
         // Nudge so that steamcompmgr releases commits.
         nudge_steamcompmgr();
     }
-    void CWaylandPlane::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
+    void CWaylandConnector::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
     {
         std::erase( m_PendingFeedbacks, pFeedback );
         wp_presentation_feedback_destroy( pFeedback );
@@ -3185,7 +3183,15 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, wp_presentation_interface.name ) )
         {
+            // v1 requires zero refresh on variable-rate outputs. v2 may
+            // report a nonzero interval there, breaking our VRR heuristic.
             m_pPresentation = (wp_presentation *)wl_registry_bind( pRegistry, uName, &wp_presentation_interface, 1u );
+            static const wp_presentation_listener listener = {
+                .clock_id = []( void *data, wp_presentation *, uint32_t id ){
+                    static_cast<CWaylandBackend *>( data )->m_nPresentationClock = clockid_t( id );
+                },
+            };
+            wp_presentation_add_listener( m_pPresentation, &listener, this );
         }
         else if ( !strcmp( pInterface, wl_output_interface.name ) )
         {
