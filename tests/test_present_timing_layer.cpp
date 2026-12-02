@@ -93,8 +93,14 @@ struct PresentedSwapchain {
 std::vector<PresentedSwapchain> presented;
 uint32_t failPresent = 0;
 uint32_t presentCalls = 0;
+VkSwapchainKHR failSwapchain = VK_NULL_HANDLE;
+void (*inspectPresent)(const VkPresentInfoKHR *) = nullptr;
 
 VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
+  for (auto *item = static_cast<const VkBaseInStructure *>(info->pNext); item; item = item->pNext)
+    CHECK(uint32_t(item->sType) != GAMESCOPE_GENERATED_FRAME_INFO);
+  if (inspectPresent)
+    inspectPresent(info);
   presentCalls++;
   if (presentCalls == failPresent)
     return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -111,9 +117,9 @@ VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
       timing ? timing->targetTime : 0, timing ? timing->presentStageQueries : 0,
       fences ? fences->pFences[i] : VK_NULL_HANDLE});
     if (info->pResults)
-      info->pResults[i] = VK_SUCCESS;
+      info->pResults[i] = info->pSwapchains[i] == failSwapchain ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
   }
-  return VK_SUCCESS;
+  return failSwapchain ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
 }
 
 PFN_vkVoidFunction VKAPI_CALL getDeviceProc(VkDevice, const char *name) {
@@ -732,6 +738,73 @@ TEST_CASE("A native present failing after a hooked present cannot return OOM", "
   CHECK(batch.results[1] == VK_ERROR_DEVICE_LOST);
 }
 
+TEST_CASE("An ordinary LSFG source preserves its immutable application present chain", "[present_timing_layer][present_batch]") {
+  using namespace GamescopeWSILayer;
+  PresentBatch batch;
+  static const VkBaseInStructure tail{VkStructureType(0x60000001), nullptr};
+  static const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_FIFO_KHR};
+  static const VkSwapchainPresentModeInfoEXT mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, &tail, 1, modes};
+  static const VkPresentTimingInfoEXT timing{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+    .flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT, .targetTime = 25'000'000,
+    .presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT};
+  static const VkPresentTimingsInfoEXT timings{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, &mode, 1, &timing};
+  static const uint64_t ids[] = {0x1'0000'0042};
+  static const VkPresentId2KHR id{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, &timings, 1, ids};
+  static uint32_t sourceIndex = 1;
+  static const LSFGVKPresentInfo hud{VkStructureType(0x4c530003), &id, 1, &sourceIndex};
+  batch.info.pNext = &hud;
+  batch.info.swapchainCount = 1;
+  inspectPresent = [](const VkPresentInfoKHR *info) {
+    const auto *driverMode = static_cast<const VkSwapchainPresentModeInfoEXT *>(info->pNext);
+    REQUIRE(driverMode->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT);
+    CHECK(driverMode->pPresentModes[0] == VK_PRESENT_MODE_MAILBOX_KHR);
+    const auto *driverHud = static_cast<const LSFGVKPresentInfo *>(driverMode->pNext);
+    REQUIRE(driverHud->sType == hud.sType);
+    CHECK(driverHud->presentIndexCount == 1);
+    CHECK(driverHud->pPresentIndex == &sourceIndex);
+    const auto *driverId = static_cast<const VkPresentId2KHR *>(driverHud->pNext);
+    REQUIRE(driverId->sType == id.sType);
+    CHECK(driverId->pPresentIds == ids);
+    CHECK(driverId->pNext == &tail);
+  };
+  defer(inspectPresent = nullptr);
+  REQUIRE(batch.run() == VK_SUCCESS);
+  REQUIRE(presented.size() == 1);
+  CHECK(presented[0].id == ids[0]);
+  CHECK(presented[0].stages == 0);
+  CHECK(hud.pNext == &id);
+  CHECK(id.pNext == &timings);
+  CHECK(timings.pNext == &mode);
+  CHECK(modes[0] == VK_PRESENT_MODE_FIFO_KHR);
+}
+
+TEST_CASE("Whole-call OOM releases all timing slots even with untouched driver results", "[present_timing_layer][present_batch]") {
+  PresentBatch batch;
+  failPresent = 1;
+  REQUIRE(batch.run() == VK_ERROR_OUT_OF_HOST_MEMORY);
+  CHECK(batch.results == std::array{VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY});
+  for (auto *state : batch.states) {
+    TimingRecord record;
+    CHECK(record.query(*state) == VK_SUCCESS);
+    CHECK(record.properties.presentationTimingCount == 0);
+    CHECK(state->timingQueue.setSize(0) == VK_SUCCESS);
+  }
+}
+
+TEST_CASE("A partial driver failure keeps the successful sibling's feedback pending", "[present_timing_layer][present_batch]") {
+  PresentBatch batch;
+  failSwapchain = batch.swapchains[0];
+  const auto result = batch.run();
+  failSwapchain = VK_NULL_HANDLE;
+  CHECK(result == VK_ERROR_OUT_OF_DATE_KHR);
+  CHECK(batch.results == std::array{VK_ERROR_OUT_OF_DATE_KHR, VK_SUCCESS});
+  TimingRecord failed, pending;
+  CHECK(failed.query(*batch.states[0]) == VK_SUCCESS);
+  CHECK(failed.properties.presentationTimingCount == 1);
+  CHECK(pending.query(*batch.states[1]) == VK_SUCCESS);
+  CHECK(pending.properties.presentationTimingCount == 0);
+}
+
 TEST_CASE("Healthy hooked batches keep the single driver present", "[present_timing_layer][present_batch]") {
   PresentBatch batch;
   CHECK(batch.run() == VK_SUCCESS);
@@ -772,7 +845,7 @@ TEST_CASE("Present slicing preserves all per-swapchain arrays and scalar metadat
   batch.info.pNext = &modeInfo;
   for (uint32_t i = 0; i < 2; i++) {
     VkResult result;
-    GamescopeWSILayer::PresentInfoSlice slice(batch.info, i, &result);
+    GamescopeWSILayer::PresentInfoChain slice(batch.info, i, &result);
     CHECK(slice.info.swapchainCount == 1);
     CHECK(slice.info.pSwapchains[0] == batch.swapchains[i]);
     CHECK(slice.info.pImageIndices[0] == batch.images[i]);
@@ -800,7 +873,7 @@ TEST_CASE("Present slicing preserves all per-swapchain arrays and scalar metadat
   group.swapchainCount = 0;
   group.pDeviceMasks = nullptr;
   batch.timingInfo.pTimingInfos = nullptr;
-  GamescopeWSILayer::PresentInfoSlice slice(batch.info, 1, nullptr);
+  GamescopeWSILayer::PresentInfoChain slice(batch.info, 1, nullptr);
   CHECK(vkroots::FindInChain<VkDeviceGroupPresentInfoKHR>(&slice.info)->swapchainCount == 0);
   CHECK(vkroots::FindInChain<VkDeviceGroupPresentInfoKHR>(&slice.info)->pDeviceMasks == nullptr);
   CHECK(vkroots::FindInChain<VkPresentTimingsInfoEXT>(&slice.info)->pTimingInfos == nullptr);
@@ -837,6 +910,61 @@ TEST_CASE("An unknown chain entry keeps the whole-batch refusal", "[present_timi
   CHECK(batch.run() == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT);
   CHECK(refused.released.empty());
   CHECK(presented.empty());
+}
+
+TEST_CASE("An unknown entry before layer-owned metadata presents through the application's chain", "[present_timing_layer][present_batch]") {
+  PresentBatch batch(true);
+  std::array<VkPresentModeKHR, 2> modes{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+  VkSwapchainPresentModeInfoEXT modeInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, &batch.fenceInfo, 2, modes.data()};
+  VkBaseInStructure unknown{static_cast<VkStructureType>(0x7fffffff), reinterpret_cast<const VkBaseInStructure *>(&modeInfo)};
+  batch.info.pNext = &unknown;
+  static std::vector<const void *> driverChain;
+  static std::vector<VkPresentModeKHR> driverModes;
+  driverChain.clear();
+  driverModes.clear();
+  inspectPresent = [](const VkPresentInfoKHR *info) {
+    for (auto *item = static_cast<const VkBaseInStructure *>(info->pNext); item; item = item->pNext)
+      driverChain.push_back(item);
+    if (auto *mode = vkroots::FindInChain<VkSwapchainPresentModeInfoEXT>(info))
+      driverModes.assign(mode->pPresentModes, mode->pPresentModes + mode->swapchainCount);
+  };
+  defer(inspectPresent = nullptr);
+  CHECK(batch.run() == VK_SUCCESS);
+  CHECK(presented.size() == 2);
+  REQUIRE(driverChain.size() == 4);
+  CHECK(driverChain[1] == &unknown);
+  CHECK(driverChain[2] == &batch.fenceInfo);
+  CHECK(driverChain[3] == &batch.idInfo);
+  CHECK(driverModes == std::vector{VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR});
+  CHECK(unknown.pNext == reinterpret_cast<const VkBaseInStructure *>(&modeInfo));
+  CHECK(modeInfo.pNext == &batch.fenceInfo);
+  CHECK(batch.idInfo.pNext == &batch.timingInfo);
+}
+
+TEST_CASE("An unknown entry before the generated-frame marker presents a native swapchain", "[present_timing_layer][present_batch]") {
+  PresentBatch batch(true);
+  setenv("GAMESCOPE_ZENITY_DISABLE", "1", 1);
+  GamescopeGeneratedFrameInfo marker{VkStructureType(GAMESCOPE_GENERATED_FRAME_INFO), &batch.fenceInfo, 0, 0};
+  VkBaseInStructure unknown{static_cast<VkStructureType>(0x7fffffff), reinterpret_cast<const VkBaseInStructure *>(&marker)};
+  batch.info.pNext = &unknown;
+  batch.info.swapchainCount = 1;
+  batch.info.pSwapchains = &batch.swapchains[1];
+  batch.info.pImageIndices = &batch.images[1];
+  static std::vector<const void *> driverChain;
+  driverChain.clear();
+  inspectPresent = [](const VkPresentInfoKHR *info) {
+    for (auto *item = static_cast<const VkBaseInStructure *>(info->pNext); item; item = item->pNext)
+      driverChain.push_back(item);
+  };
+  defer(inspectPresent = nullptr);
+  CHECK(batch.run() == VK_SUCCESS);
+  REQUIRE(presented.size() == 1);
+  CHECK(presented[0].swapchain == batch.swapchains[1]);
+  REQUIRE(driverChain.size() == 4);
+  CHECK(driverChain[0] == &unknown);
+  CHECK(driverChain[1] == &batch.fenceInfo);
+  CHECK(unknown.pNext == reinterpret_cast<const VkBaseInStructure *>(&marker));
+  CHECK(marker.pNext == &batch.fenceInfo);
 }
 
 TEST_CASE("A rejected last swapchain still ends the frame", "[present_timing_layer][present_batch]") {
@@ -1025,7 +1153,7 @@ TEST_CASE("Retiring an old swapchain preserves its surface globals and successor
 
 TEST_CASE("A timed present round-trips through the gamescope protocol", "[present_timing_layer][surface_globals]") {
   using namespace GamescopeWSILayer;
-  WaylandTestServer peer;
+  WaylandTestServer peer(true, 3);
   auto owner = GamescopeWaylandObjects::get(peer.display);
   REQUIRE(owner.valid());
   auto *appSurface = peer.CreateSurface();
@@ -1060,14 +1188,52 @@ TEST_CASE("A timed present round-trips through the gamescope protocol", "[presen
   VkDeviceCreateInfo createInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   vkroots::VkDeviceDispatch device(getSurfaceDeviceProc, VK_NULL_HANDLE, VK_NULL_HANDLE, nullptr, &createInfo);
   vkroots::VkQueueDispatch queue(VK_NULL_HANDLE, &device);
+  GamescopeGeneratedFrameInfo insert{VkStructureType(GAMESCOPE_GENERATED_FRAME_INFO), nullptr, target / 2,
+    VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT};
+  VkPresentTimeGOOGLE googleTime{73, 0x1'0000'0007};
+  VkPresentTimesInfoGOOGLE google{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, &ids, 1, &googleTime};
+  uint64_t expectedTarget = target;
+  uint32_t expectedFlags = flags;
+  SECTION("Native EXT timing") {}
+  SECTION("An immutable HUD chain and a generated target share one serial") {
+    state->sourceTimingEnabled = true;
+    timing.targetTime = timing.flags = 0;
+    static const VkPresentTimingInfoEXT immutableQuery{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+      .presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT};
+    static const VkPresentTimingsInfoEXT queries{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, nullptr, 1, &immutableQuery};
+    static const GamescopeGeneratedFrameInfo marker{VkStructureType(GAMESCOPE_GENERATED_FRAME_INFO), &queries,
+      0x8000'0002, VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT};
+    static const uint64_t immutableId = 42;
+    static const VkPresentId2KHR prefix{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, &marker, 1, &immutableId};
+    info.pNext = &prefix;
+    expectedTarget = marker.targetTime;
+    expectedFlags = marker.flags | GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_GENERATED;
+  }
+  SECTION("Zero-target EXT options only request feedback") {
+    timing.targetTime = 0;
+    expectedTarget = expectedFlags = 0;
+  }
+  SECTION("A GOOGLE target and a zero-target EXT query preserve both feedback IDs") {
+    timing.targetTime = 0;
+    info.pNext = &google;
+    expectedTarget = googleTime.desiredPresentTime;
+    expectedFlags = 0;
+  }
+
   REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
   CHECK(presented.size() == 1);
   peer.Sync();
 
   const auto requests = peer.TimingRequests();
   REQUIRE(requests.size() == 1);
-  CHECK(requests[0].target == target);
-  CHECK(requests[0].flags == flags);
+  CHECK(requests[0].target == expectedTarget);
+  CHECK(requests[0].flags == expectedFlags);
+  if (info.pNext == &google) {
+    CHECK(requests[0].googleId == googleTime.presentID);
+    CHECK(requests[0].googleTarget == googleTime.desiredPresentTime);
+  } else {
+    CHECK_FALSE(requests[0].googleId);
+  }
 
   peer.SendTimingProperties(8'333'333, 8'333'333);
   peer.SendPresentTiming(requests[0].serial, 0x2'0000'0010, 0x2'0000'0020, 0x2'0000'0030);
@@ -1087,9 +1253,54 @@ TEST_CASE("A timed present round-trips through the gamescope protocol", "[presen
   CHECK(VkDeviceOverrides::GetPastPresentationTimingEXT(device, VK_NULL_HANDLE, &pastInfo, &pastProperties) == VK_SUCCESS);
   CHECK(pastProperties.presentationTimingCount == 1);
   CHECK(past.presentId == id);
+  CHECK(past.targetTime == timing.targetTime);
   CHECK(past.reportComplete);
   CHECK(stage.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT);
   CHECK(stage.time == 0x2'0000'0030);
+
+  // An untimed insert still carries frame identity without a public timing slot or ID.
+  insert.pNext = nullptr;
+  insert.targetTime = 0;
+  insert.flags = flags;
+  info.pNext = &insert;
+  state->sourceTimingEnabled = true;
+  state->presentTimingEnabled = false;
+  REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+  peer.Sync();
+  const auto untimed = peer.TimingRequests();
+  REQUIRE(untimed.size() == 2);
+  CHECK(untimed[1].target == 0);
+  CHECK(untimed[1].flags == GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_GENERATED);
+  CHECK_FALSE(untimed[1].googleId);
+  peer.SendPresentTiming(untimed[1].serial, 1, 2, 3);
+  peer.Sync();
+  TimingRecord record;
+  REQUIRE(waylandPumpEvents(peer.display, state->eventQueue, state->globalsQueue) >= 0);
+  CHECK(record.query(*state) == VK_SUCCESS);
+  CHECK(record.properties.presentationTimingCount == 0);
+
+  info.pNext = nullptr;
+  REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+  peer.Sync();
+  CHECK(peer.TimingRequests().size() == 2);
+
+  // Driver OOM before pResults is filled must disarm the insert before an untimed retry.
+  info.pNext = &insert;
+  result = VK_SUCCESS;
+  failPresent = presentCalls + 1;
+  REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_ERROR_OUT_OF_HOST_MEMORY);
+  CHECK(result == VK_ERROR_OUT_OF_HOST_MEMORY);
+  peer.Sync();
+  const auto failed = peer.TimingRequests();
+  REQUIRE(failed.size() == 4);
+  CHECK(failed[2].flags == GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_GENERATED);
+  CHECK(failed[3].serial == 0);
+
+  // Failed negotiation consumes a recognized marker without submitting a timing request.
+  state->sourceTimingEnabled = false;
+  REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+  peer.Sync();
+  CHECK(peer.TimingRequests().size() == 4);
 
   VkDeviceOverrides::DestroySwapchainKHR(device, VK_NULL_HANDLE, handle, nullptr);
   gamescopeSurfaces.erase(surface);
