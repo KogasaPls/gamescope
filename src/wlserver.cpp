@@ -3705,17 +3705,19 @@ std::pair<int, int> wlserver_get_surface_extent( struct wlr_surface *pSurface )
 	return std::make_pair( pSurface->current.width, pSurface->current.height );
 }
 
-bool ShouldDrawCursor();
-void wlserver_oncursorevent()
+static void wlserver_oncursorevent()
 {
-	// Don't repaint if we would use a nested cursor.
-	if ( !ShouldDrawCursor() )
+	assert( wlserver_is_command_thread() );
+	if ( g_bShutdownWLServer )
 		return;
 
+	if ( wlserver.sync_host_cursor )
+		wlserver.sync_host_cursor();
+
+	// The compositor owns the focus map. It decides whether this motion
+	// needs a repaint independently of cursor image or visibility changes.
 	if ( !wlserver.bCursorHidden && wlserver.bCursorHasImage )
-	{
-		hasCursorRepaint = true;
-	}
+		wlserver.cursor_motion = true;
 }
 
 bool wlserver_input_held()
@@ -4193,6 +4195,7 @@ static void wlserver_warp_to_constraint_hint()
 
 		if ( !bSynthetic )
 			wlserver.bCursorHidden = !wlserver.bCursorHasImage;
+		wlserver_oncursorevent();
 	}
 }
 
@@ -4227,6 +4230,7 @@ static void wlserver_update_cursor_constraint()
 					&wlserver.mouse_surface_cursorx, &wlserver.mouse_surface_cursory ) )
 			{
 				wlr_seat_pointer_warp( wlserver.wlr.seat, wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
+				wlserver_oncursorevent();
 			}
 		}
 	}
@@ -4541,6 +4545,29 @@ static void apply_touchscreen_orientation(GamescopePanelOrientation orientation,
 
 	*x = tx;
 	*y = ty;
+}
+
+std::pair<double, double> wlserver_cursor_position()
+{
+	assert( wlserver_is_command_thread() );
+
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
+		return std::make_pair( pConstraint->current.cursor_hint.x, pConstraint->current.cursor_hint.y );
+
+	return std::make_pair( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
+}
+
+// The inverse of the output to surface mapping in wlserver_touchmotion, in output pixels.
+std::optional<std::pair<double, double>> wlserver_cursor_output_position()
+{
+	assert( wlserver_is_command_thread() );
+
+	if ( !wlserver.mouse_focus_surface || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+		return std::nullopt;
+
+	auto [ sx, sy ] = wlserver_cursor_position();
+	return std::make_pair( sx / focusedWindowScaleX - focusedWindowOffsetX, sy / focusedWindowScaleY - focusedWindowOffsetY );
 }
 
 void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool bAlwaysWarpCursor, gamescope::IBackendConnector* connector )
