@@ -1141,6 +1141,8 @@ static_assert( gamescope::k_uPresentTimingRelative == GAMESCOPE_SWAPCHAIN_PRESEN
 static_assert( gamescope::k_uPresentTimingNearest == GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_NEAREST_REFRESH_CYCLE );
 
 
+static_assert( gamescope::k_uPresentTimingGenerated == GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_GENERATED );
+
 static void gamescope_swapchain_handle_resource_destroy( struct wl_resource *resource )
 {
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
@@ -1268,10 +1270,10 @@ static void gamescope_swapchain_set_present_time( struct wl_client *client, stru
 	if ( wl_info && route != s_PresentTimingRoutes.end() )
 	{
 		wlserver_present_timing_discard( wl_info->present_timing );
+		uint64_t target = (uint64_t(desired_present_time_hi) << 32) | desired_present_time_lo;
 		wl_info->present_timing = {
-			.serial = present_id,
-			.target = (uint64_t(desired_present_time_hi) << 32) | desired_present_time_lo,
-			.legacy = true,
+			.target = target,
+			.google_feedback = VkPresentTimeGOOGLE{ present_id, target },
 			.route = route->second,
 		};
 	}
@@ -1295,7 +1297,7 @@ static void gamescope_swapchain_set_present_timing( struct wl_client *client, st
 	gamescope::PresentTiming timing{
 		.serial = (uint64_t(serial_hi) << 32) | serial_lo,
 		.target = (uint64_t(target_hi) << 32) | target_lo,
-		.flags = flags,
+		.flags = wl_resource_get_version( resource ) >= 3 ? flags : flags & ~gamescope::k_uPresentTimingGenerated,
 		.route = route->second,
 	};
 	// The surface may already be gone while its swapchain resource lives on.
@@ -1305,6 +1307,14 @@ static void gamescope_swapchain_set_present_timing( struct wl_client *client, st
 		return;
 	}
 	info->present_timing = std::move( timing );
+}
+
+static void gamescope_swapchain_add_present_time_feedback( struct wl_client *, struct wl_resource *resource,
+	uint32_t present_id, uint32_t target_hi, uint32_t target_lo )
+{
+	auto *info = static_cast<wlserver_wl_surface_info *>( wl_resource_get_user_data( resource ) );
+	if ( info && info->present_timing.serial && info->present_timing.route->resource == resource )
+		info->present_timing.google_feedback = VkPresentTimeGOOGLE{ present_id, (uint64_t(target_hi) << 32) | target_lo };
 }
 
 static void gamescope_swapchain_set_present_mode( struct wl_client *client, struct wl_resource *resource, uint32_t present_mode )
@@ -1325,6 +1335,7 @@ static const struct gamescope_swapchain_interface gamescope_swapchain_impl = {
 	.set_hdr_metadata = gamescope_swapchain_set_hdr_metadata,
 	.set_present_time = gamescope_swapchain_set_present_time,
 	.set_present_timing = gamescope_swapchain_set_present_timing,
+	.add_present_time_feedback = gamescope_swapchain_add_present_time_feedback,
 };
 
 static void gamescope_swapchain_factory_v2_destroy( struct wl_client *client, struct wl_resource *resource )
@@ -1374,7 +1385,7 @@ static void gamescope_swapchain_factory_v2_bind( struct wl_client *client, void 
 
 static void create_gamescope_swapchain_factory_v2( void )
 {
-	uint32_t version = 2;
+	uint32_t version = 3;
 	wl_global_create( wlserver.display, &gamescope_swapchain_factory_v2_interface, version, NULL, gamescope_swapchain_factory_v2_bind );
 }
 
@@ -1904,18 +1915,19 @@ void wlserver_present_timing_report( gamescope::PresentTiming &timing, uint64_t 
 {
 	assert( wlserver_is_lock_held() );
 	auto serial = std::exchange( timing.serial, std::nullopt );
-	if ( !serial || !timing.route || !timing.route->resource )
+	auto google = std::exchange( timing.google_feedback, std::nullopt );
+	if ( !timing.route || !timing.route->resource )
 		return;
 
 	wl_resource *resource = timing.route->resource;
-	if ( timing.legacy )
+	if ( google )
 	{
 		uint64_t margin = earliest_present_time > earliest_latch_time ? earliest_present_time - earliest_latch_time : 0;
-		gamescope_swapchain_send_past_present_timing( resource, uint32_t(*serial),
-			timing.target >> 32, uint32_t(timing.target), pixel_out >> 32, uint32_t(pixel_out),
+		gamescope_swapchain_send_past_present_timing( resource, google->presentID,
+			google->desiredPresentTime >> 32, uint32_t(google->desiredPresentTime), pixel_out >> 32, uint32_t(pixel_out),
 			earliest_present_time >> 32, uint32_t(earliest_present_time), margin >> 32, uint32_t(margin) );
 	}
-	else if ( timing.route->SendPresentTiming( *serial, queue_end, dequeued, pixel_out ) )
+	if ( serial && timing.route->SendPresentTiming( *serial, queue_end, dequeued, pixel_out ) )
 	{
 		present_timing_log.debugf( "report serial %lu: queued %lu, dequeued %lu, pixel out %lu", *serial, queue_end, dequeued, pixel_out );
 	}
@@ -1924,9 +1936,8 @@ void wlserver_present_timing_report( gamescope::PresentTiming &timing, uint64_t 
 void wlserver_present_timing_discard( gamescope::PresentTiming &timing )
 {
 	// Version 1 never reported dropped frames, keep that behavior.
-	if ( timing.legacy )
-		timing.serial = std::nullopt;
-	else
+	timing.google_feedback.reset();
+	if ( timing.serial )
 		wlserver_present_timing_report( timing, 0, 0, 0, 0, 0 );
 }
 
