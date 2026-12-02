@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <time.h>
 
 namespace gamescope
 {
@@ -43,6 +44,12 @@ namespace gamescope
         // Strictly under half a cycle, so a target exactly between two vblanks keeps the later one.
         uint64_t tolerance = flags & k_uPresentTimingNearest && cycle ? ( cycle - 1 ) / 2 : 0;
         return target > tolerance ? target - tolerance : 0;
+    }
+
+    inline uint64_t MonotonicFeedbackTime( clockid_t clock, uint64_t presented, uint64_t received )
+    {
+        // A different host epoch cannot be fed to the CLOCK_MONOTONIC vblank timer.
+        return clock == CLOCK_MONOTONIC ? presented : received;
     }
 
     // Each flip re-anchors the vblank grid, so count refreshes from an anchor on the same grid.
