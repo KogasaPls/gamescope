@@ -8550,11 +8550,20 @@ static bool has_legacy_mangoapp_reader()
 	return false;
 }
 
+// A ready image can wake the VRR loop between timer ticks. The last timer
+// target can then precede the image, and wp_presentation v1 has no fixed interval.
+static void send_guest_presentation( std::vector<wlserver_presentation_feedback_ref> &feedbacks,
+	uint64_t vrrEstimate, uint64_t refreshCycle, uint64_t sequence )
+{
+	const bool fixed = s_PredictedRefreshGrid != 0;
+	wlserver_presentation_feedback_presented( feedbacks,
+		fixed ? g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank : vrrEstimate,
+		fixed ? refreshCycle : 0, sequence );
+}
+
 void handle_presented_for_window( steamcompmgr_win_t* w )
 {
 	// wlserver_lock is held.
-
-	uint64_t next_refresh_time = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
 
 	uint64_t refresh_cycle = window_refresh_cycle( w );
 	bool vrr = GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->IsVRRActive();
@@ -8582,8 +8591,9 @@ void handle_presented_for_window( steamcompmgr_win_t* w )
 			lastCommit->predicted_present_time, lastCommit->earliest_present_time, lastCommit->earliest_latch_time );
 		if ( !lastCommit->presentation_feedbacks.empty() )
 		{
-			wlserver_presentation_feedback_presented( lastCommit->presentation_feedbacks,
-				next_refresh_time, refresh_cycle, ++w->presentation_sequence );
+			send_guest_presentation( lastCommit->presentation_feedbacks,
+				std::max( lastCommit->predicted_present_time, lastCommit->latch_time ),
+				refresh_cycle, ++w->presentation_sequence );
 		}
 	}
 
@@ -9973,10 +9983,9 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 		for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
 		{
 			if ( !commit.presentation_feedbacks.empty() )
-				wlserver_presentation_feedback_presented(
-					commit.presentation_feedbacks,
-					g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle,
-					commit.sequence );
+				send_guest_presentation( commit.presentation_feedbacks,
+					std::max( s_PredictedPresentTime, get_time_in_nanos() ),
+					g_SteamCompMgrAppRefreshCycle, commit.sequence );
 		}
 		wlserver_non_toplevel_deferred_commits().clear();
 
