@@ -2852,6 +2852,19 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	return transform;
 }
 
+static steamcompmgr_win_t *surface_tree_window( const std::shared_ptr<wlserver_surface_ref> &root )
+{
+	if ( !root || !root->pSurface )
+		return nullptr;
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+		if ( win->xdg().surface.main_surface == root->pSurface )
+			return win.get();
+	for ( size_t i = 0; auto *server = wlserver_get_xwayland_server( i ); ++i )
+		if ( auto *win = find_win( server->ctx.get(), root->pSurface ) )
+			return win;
+	return nullptr;
+}
+
 static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	FrameInfo_t::Layer_t *parentLayer, uint32_t zPos, struct FrameInfo_t *frameInfo )
 {
@@ -2899,6 +2912,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	{
 		layer->acquirePoint = pInfo->pLastAcquirePoint;
 		layer->producerRelease = pInfo->pChildReleasePoint;
+		layer->childPresentation = pInfo->childPresentation.lock();
 	}
 
 	if ( layer->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB )
@@ -3043,15 +3057,21 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 	}
 
 	FrameInfo_t::Layer_t *layer = paint_window_commit( lastCommit, w, scaleW, frameInfo, cursor, flags, flOpacityScale, fit );
+	if ( layer && lastCommit->present_estimate.nestedTimedPaint &&
+	     ( lastCommit->present_timing.HasFeedback() || !lastCommit->presentation_feedbacks.empty() ) )
+	{
+		layer->timedWindow = w;
+		layer->timedCommit = lastCommit.get();
+	}
 
 	// Subsurfaces and popups are painted here instead of paint_all so their
 	// layers are drawn above the base plane they belong to.
 	if ( layer && ( flags & ( PaintWindowFlag::BasePlane | PaintWindowFlag::SurfaceTree ) ) && lastCommit )
 	{
+		wlserver_lock();
 		struct wlr_surface *rootSurface = lastCommit->surf;
-		if ( rootSurface )
+		if ( rootSurface && ( rootSurface == w->main_surface() || rootSurface == w->override_surface() ) )
 		{
-			wlserver_lock();
 			layer->surface = wlserver_surface_get_ref( rootSurface );
 			if ( w->type != steamcompmgr_win_type_t::XDG || rootSurface == w->main_surface() )
 			{
@@ -3072,8 +3092,8 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 					wlr_xdg_surface_for_each_popup_surface( xdgSurface, paint_popup_surface, &popupData );
 				}
 			}
-			wlserver_unlock();
 		}
+		wlserver_unlock();
 	}
 
 	if ( layer && ( flags & PaintWindowFlag::BasePlane ) )
@@ -3398,6 +3418,74 @@ gamescope::ConVar<bool> cv_paint_steam_overlay_plane{ "paint_steam_overlay_plane
 gamescope::ConVar<bool> cv_paint_external_overlay_plane{ "paint_external_overlay_plane", true };
 gamescope::ConVar<bool> cv_paint_cursor_plane{ "paint_cursor_plane", true };
 gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
+
+static void report_window_presentation( steamcompmgr_win_t *w, commit_t *commit, const gamescope::OutputTiming &timing );
+
+static void finish_layer_presentations( global_focus_t *focus, const FrameInfo_t &frame,
+	const FrameInfo_t::LayerPresentation &result, uint64_t latch )
+{
+	wlserver_lock();
+	const auto &timing = focus->Timing();
+	// This paint can land between normal passes. Its first reachable pixel
+	// follows the current prediction's phase, even if the last fired pass
+	// belonged to the previous mode.
+	const uint64_t shown = timing.grid
+		? gamescope::PredictFixedPresentTime( latch, timing.predicted % timing.grid, timing.grid )
+		: std::max( timing.predicted, latch );
+	for ( int i = 0; i < frame.layers.count(); ++i )
+	{
+		if ( !( result.sampled & ( 1u << i ) ) )
+			continue;
+		const auto &layer = frame.layers.get( i );
+		if ( layer.timedCommit )
+			report_window_presentation( layer.timedWindow, layer.timedCommit, timing );
+
+		const auto &feedback = layer.childPresentation;
+		if ( !feedback || !feedback->Pending() )
+			continue;
+		auto *win = surface_tree_window( feedback->root );
+		if ( feedback->timing.route )
+			feedback->timing.route->source_anchor.Latch( feedback->timing.flags, shown, timing.grid );
+		wlserver_present_timing_report( feedback->timing, feedback->queued, latch, shown, shown, latch );
+		if ( !feedback->feedbacks.empty() )
+			wlserver_presentation_feedback_presented( feedback->feedbacks, shown,
+				timing.grid ? timing.cycle : 0, win ? ++win->presentation_sequence : timing.index );
+	}
+
+	// Only commits known before this paint can have missed it. A newer client
+	// commit may already be waiting in wlserver's import queue.
+	std::erase_if( wlserver.childPresentations, [&]( const auto &feedback )
+	{
+		if ( !feedback->Pending() )
+			return true;
+		auto *win = surface_tree_window( feedback->root );
+		if ( !win || focus->LayerFor( win ) == WindowLayer::Absent )
+			return false;
+		for ( int i = 0; i < frame.layers.count(); ++i )
+			if ( ( result.retry & ( 1u << i ) ) && frame.layers.get( i ).childPresentation == feedback )
+				return false;
+
+		if ( !gamescope::Algorithm::Contains( feedback->missedOutputs, focus->ulVirtualFocusKey ) )
+			feedback->missedOutputs.push_back( focus->ulVirtualFocusKey );
+		for ( const auto &[key, owner] : g_VirtualConnectorFocuses )
+			if ( owner.LayerFor( win ) != WindowLayer::Absent && !gamescope::Algorithm::Contains( feedback->missedOutputs, key ) )
+				return false;
+		feedback->Discard();
+		return true;
+	} );
+	wlserver_unlock();
+}
+
+// A busy flip has no other wakeup. A suspended connector (including SDL
+// waiting for its show event) requests its own repaint when it resumes.
+static bool finish_submission( global_focus_t *focus, const FrameInfo_t &frame, int result, uint64_t latch )
+{
+	if ( result == -EBUSY || result == -EAGAIN )
+		return false;
+	if ( frame.presentation && result != -EACCES )
+		finish_layer_presentations( focus, frame, result == 0 ? *frame.presentation : FrameInfo_t::LayerPresentation{}, latch );
+	return true;
+}
 
 // False when this connector needs to retry the frame at the next vblank.
 static bool
@@ -3814,13 +3902,21 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t paint
 		}
 	}
 
+	FrameInfo_t::LayerPresentation submittedLayers;
+	if ( !wlserver.childPresentations.empty() )
+		frameInfo.presentation = &submittedLayers;
+	for ( int i = 0; !frameInfo.presentation && i < frameInfo.layers.count(); ++i )
+		if ( frameInfo.layers.get( i ).WantsPresentation() )
+			frameInfo.presentation = &submittedLayers;
+	if ( frameInfo.presentation )
+		submittedLayers.sampled = frameInfo.VisibleFeedbackLayers( { 0, 0, currentOutputWidth, currentOutputHeight } );
+
+	const uint64_t latch = frameInfo.presentation ? get_time_in_nanos() : 0;
 	const int nPresentResult = pConnector ? pConnector->Present( &frameInfo, async ) : 0;
+	const bool finished = finish_submission( pFocus, frameInfo, pConnector ? nPresentResult : -ENODEV, latch );
+	frameInfo.presentation = nullptr;
 	if ( nPresentResult != 0 )
-	{
-		// Only a backend that dropped the frame for a retry leaves its damage
-		// pending; any other failure is the frame's end, as before.
-		return nPresentResult != -EAGAIN;
-	}
+		return finished;
 
 	if ( pConnector && touchMapping && pFocus == GetCurrentMouseFocus() )
 		publish_touch_mapping( *touchMapping );
@@ -8713,6 +8809,15 @@ static gamescope::CTimerFunction g_NestedPresentTimer{ []
 	s_ulNestedTargetWake = 0;
 }};
 
+static void schedule_nested_target( uint64_t target )
+{
+	if ( !s_ulNestedTargetWake || target < s_ulNestedTargetWake )
+	{
+		g_NestedPresentTimer.ArmTimer( target );
+		s_ulNestedTargetWake = target;
+	}
+}
+
 static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, const commit_t &commit,
 	uint64_t now, const gamescope::OutputTiming &timing, bool &nestedTarget )
 {
@@ -8752,11 +8857,7 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 		const uint64_t target = gamescope::PresentTargetThreshold( entry.desiredPresentTime, entry.timingFlags, nearestCycle );
 		if ( now >= target )
 			return false;
-		if ( !s_ulNestedTargetWake || target < s_ulNestedTargetWake )
-		{
-			g_NestedPresentTimer.ArmTimer( target );
-			s_ulNestedTargetWake = target;
-		}
+		schedule_nested_target( target );
 		if ( entry.fifo && timing.grid && *hostCycle &&
 		     ( cycle == timing.cycle || gamescope::PresentTargetReached( target, predicted,
 		         entry.presentAnchor, entry.presentAnchorGrid, timing.grid, timing.gridRate ) ) )
@@ -8962,6 +9063,19 @@ static void send_guest_presentation( std::vector<wlserver_presentation_feedback_
 		timing.grid ? refreshCycle : 0, sequence );
 }
 
+static void report_window_presentation( steamcompmgr_win_t *w, commit_t *commit, const gamescope::OutputTiming &timing )
+{
+	// The timing report must reach the client before its present-wait feedback.
+	wlserver_present_timing_report( commit->present_timing, commit->present_time, commit->latch_time,
+		commit->present_estimate.time, commit->earliest_present_time, commit->earliest_latch_time );
+	if ( !commit->presentation_feedbacks.empty() )
+	{
+		send_guest_presentation( commit->presentation_feedbacks, timing,
+			commit->present_estimate, commit->latch_time,
+			window_refresh_cycle( w, timing ), ++w->presentation_sequence );
+	}
+}
+
 void handle_presented_for_window( steamcompmgr_win_t* w )
 {
 	// wlserver_lock is held.
@@ -8990,15 +9104,7 @@ void handle_presented_for_window( steamcompmgr_win_t* w )
 			}
 		}
 
-		// The timing report must reach the client before its present-wait feedback.
-		wlserver_present_timing_report( lastCommit->present_timing, lastCommit->present_time, lastCommit->latch_time,
-			lastCommit->present_estimate.time, lastCommit->earliest_present_time, lastCommit->earliest_latch_time );
-		if ( !lastCommit->presentation_feedbacks.empty() )
-		{
-			send_guest_presentation( lastCommit->presentation_feedbacks, timing,
-				lastCommit->present_estimate, lastCommit->latch_time,
-				refresh_cycle, ++w->presentation_sequence );
-		}
+		report_window_presentation( w, lastCommit, timing );
 	}
 
 	if (struct wlr_surface *surface = w->current_surface())
@@ -9550,120 +9656,94 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 	}
 }
 
-static struct wlr_surface *surface_commit_root( struct wlr_surface *surface )
+static void check_new_non_toplevel_res( std::vector<NonToplevelCommit_t> queue )
 {
-	while ( surface )
+	if ( queue.empty() )
+		return;
+	wlserver_lock();
+	for ( auto &entry : queue )
 	{
-		surface = wlr_surface_get_root_surface( surface );
-		auto *xdg = surface ? wlr_xdg_surface_try_from_wlr_surface( surface ) : nullptr;
-		if ( !xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP )
-			break;
-		surface = xdg->popup->parent;
-	}
-	return surface;
-}
-
-static void check_new_non_toplevel_res()
-{
-	struct NonToplevelImport_t {
-		std::shared_ptr<struct wlr_buffer> buf;
-		std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
-	};
-
-	std::vector<NonToplevelImport_t> imports;
-
-	{
-		wlserver_lock();
-
-		std::vector<ResListEntry_t> queue = wlserver_non_toplevel_commit_queue();
-		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-		imports.reserve( queue.size() );
-
-		for ( auto &entry : queue )
+		if ( auto *win = surface_tree_window( entry.root ) )
 		{
-			NonToplevelCommit_t commit = {};
-			commit.surf = entry.surf;
-			commit.buf = std::shared_ptr<struct wlr_buffer>( entry.buf,
-				[]( struct wlr_buffer *pBuffer ) { wlr_buffer_unlock( pBuffer ); } );
-			commit.root = surface_commit_root( entry.surf );
-
-			steamcompmgr_win_t *pRootWin = nullptr;
-			for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
+			win->receivedDoneCommit = true;
+			win->childCommitCount++;
+			for ( auto &[key, focus] : g_VirtualConnectorFocuses )
 			{
-				if ( commit.root && xdg_win->xdg().surface.main_surface == commit.root )
-				{
-					pRootWin = xdg_win.get();
-					break;
-				}
+				const auto layer = focus.LayerFor( win );
+				focus.baseRepaint |= layer == WindowLayer::Base;
+				focus.overlayRepaint |= focus.RepaintsOverlay( layer );
 			}
-
-			for ( size_t i = 0; commit.root && !pRootWin; ++i )
-			{
-				auto *server = wlserver_get_xwayland_server( i );
-				if ( !server )
-					break;
-				pRootWin = find_win( server->ctx.get(), commit.root );
-			}
-			if ( pRootWin )
-			{
-				pRootWin->receivedDoneCommit = true;
-				pRootWin->childCommitCount++;
-				if ( auto *owner = window_focus( pRootWin ) )
-					commit.connectorKey = owner->ulVirtualFocusKey;
-				for ( auto &[key, focus] : g_VirtualConnectorFocuses )
-				{
-					const auto layer = focus.LayerFor( pRootWin );
-					focus.baseRepaint |= layer == WindowLayer::Base;
-					focus.overlayRepaint |= focus.RepaintsOverlay( layer );
-				}
-				if ( !entry.presentation_feedbacks.empty() )
-					commit.sequence = ++pRootWin->presentation_sequence;
-			}
-
-			commit.presentation_feedbacks = std::move( entry.presentation_feedbacks );
-			commit.pReleasePoint = std::move( entry.pReleasePoint );
-
-			imports.push_back( NonToplevelImport_t{ commit.buf, commit.pReleasePoint } );
-			deferred.push_back( std::move( commit ) );
 		}
-
-		wlserver_unlock();
+		if ( entry.presentation )
+			wlserver.childPresentations.push_back( std::move( entry.presentation ) );
 	}
+	wlserver_unlock();
 
-	// paint_surface_layer only looks textures up by buffer, so a commit whose
-	// texture has not been imported yet would not be drawn at all.
-	for ( auto &import : imports )
+	// Buffer import can acquire the Wayland lock. The queue keeps its buffer
+	// locks across the device work, including if the client destroys its tree.
+	for ( const auto &entry : queue )
 	{
-		if ( !s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
+		if ( !entry.buf )
+			continue;
+
+		if ( !s_BufferMemos.LookupVulkanTexture( entry.buf ) )
 		{
 			struct wlr_dmabuf_attributes dmabuf = {};
 			gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
-			if ( wlr_buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
+			if ( wlr_buffer_get_dmabuf( entry.buf, &dmabuf ) )
 				pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 
 			gamescope::OwningRc<CVulkanTexture> pTex =
-				vulkan_create_texture_from_wlr_buffer( import.buf.get(), std::move( pBackendFb ) );
+				vulkan_create_texture_from_wlr_buffer( entry.buf, std::move( pBackendFb ) );
 			if ( pTex )
-				s_BufferMemos.MemoizeBuffer( import.buf.get(), std::move( pTex ) );
+				s_BufferMemos.MemoizeBuffer( entry.buf, std::move( pTex ) );
 		}
 
-		if ( auto pTex = s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
+		if ( auto pTex = s_BufferMemos.LookupVulkanTexture( entry.buf ) )
 		{
 			if ( auto *pFb = pTex->GetBackendFb() )
 			{
-				if ( import.pReleasePoint )
-					pFb->SetReleasePoint( import.pReleasePoint );
+				if ( entry.pReleasePoint )
+					pFb->SetReleasePoint( entry.pReleasePoint );
 				else
-					pFb->SetBuffer( import.buf.get() );
+					pFb->SetBuffer( entry.buf );
 			}
 		}
 	}
+	wlserver_lock();
+	for ( auto &entry : queue )
+		wlr_buffer_unlock( entry.buf );
+	wlserver_unlock();
 }
 
-void check_new_xdg_res()
+static void discard_unpaintable_child_presentations()
 {
-	std::vector<ResListEntry_t> tmp_queue = wlserver_xdg_commit_queue();
-	for ( auto &entry : tmp_queue )
+	if ( wlserver.childPresentations.empty() )
+		return;
+	wlserver_lock();
+	std::erase_if( wlserver.childPresentations, []( const auto &feedback )
+	{
+		auto *info = get_wl_surface_info( feedback->surface->pSurface );
+		auto *win = surface_tree_window( feedback->root );
+		if ( feedback->Pending() && info && info->wlr->mapped && info->childPresentation.lock() == feedback && win )
+		{
+			for ( const auto &[key, focus] : g_VirtualConnectorFocuses )
+				if ( focus.LayerFor( win ) != WindowLayer::Absent )
+					return false;
+			// A newly mapped window can gain focus when its first acquire
+			// signals. Until then its synchronized children can still be drawn.
+			if ( !win->commit_queue.empty() && !get_window_last_done_commit_peek( win ) )
+				return false;
+		}
+		feedback->Discard();
+		return true;
+	} );
+	wlserver_unlock();
+}
+
+static void check_new_xdg_res( std::vector<ResListEntry_t> queue )
+{
+	for ( auto &entry : queue )
 	{
 		steamcompmgr_win_t *w = nullptr;
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
@@ -10420,9 +10500,51 @@ static bool g_bWasFSRActive = false;
 
 bool g_bAppWantsHDRCached = false;
 
+// Called under the Wayland lock, before taking the import queues. Other
+// locks (in particular a synchronized parent) still apply after ours drops.
+static void admit_timed_children( uint64_t now )
+{
+	std::erase_if( wlserver.childTargets, [now]( ChildTarget &entry )
+	{
+		auto *info = get_wl_surface_info( entry.surface->pSurface );
+		if ( !info )
+			return true;
+
+		auto feedback = info->feedbackByCommit.find( entry.seq );
+		if ( feedback != info->feedbackByCommit.end() && feedback->second.timing.target )
+		{
+			const auto &timing = feedback->second.timing;
+			if ( !entry.target )
+				entry.target = gamescope::ResolvePresentTarget( timing.target, timing.flags,
+					timing.route ? timing.route->source_anchor.time : 0 );
+			// A child can be shared across outputs. Without a common known
+			// refresh cycle, even nearest-refresh requests use the full target.
+			if ( now < *entry.target )
+			{
+				schedule_nested_target( *entry.target );
+				return false;
+			}
+		}
+		wlr_surface_unlock_cached( info->wlr, entry.seq );
+		return true;
+	} );
+}
+
 void steamcompmgr_check_xdg( bool anyVBlank )
 {
-	if (wlserver_xdg_dirty())
+	// A synchronized child wakes this thread while wlroots is still applying
+	// the parent. Take both queues and their window list at the same boundary.
+	wlserver_lock();
+	if ( !wlserver.childTargets.empty() )
+		admit_timed_children( get_time_in_nanos() );
+	auto childCommits = std::exchange( wlserver.non_toplevel_commit_queue, {} );
+	auto xdgCommits = wlserver_xdg_commit_queue();
+	auto windows = wlserver_xdg_dirty() ? std::optional{ wlserver_get_xdg_shell_windows() } : std::nullopt;
+	wlserver_unlock( false );
+
+	// Replacing the list can destroy the last commit of a closed window.
+	// Its destructor acquires the Wayland lock.
+	if ( windows )
 	{
 		for ( auto &iter : g_VirtualConnectorFocuses )
 		{
@@ -10449,12 +10571,12 @@ void steamcompmgr_check_xdg( bool anyVBlank )
 		if (s_PipewireFocus.focusWindow && s_PipewireFocus.focusWindow->type == steamcompmgr_win_type_t::XDG)
 			s_PipewireFocus.focusWindow = nullptr;
 #endif
-		g_steamcompmgr_xdg_wins = wlserver_get_xdg_shell_windows();
+		g_steamcompmgr_xdg_wins = std::move( *windows );
 		MakeFocusDirty();
 	}
 
-	check_new_non_toplevel_res();
-	check_new_xdg_res();
+	check_new_non_toplevel_res( std::move( childCommits ) );
+	check_new_xdg_res( std::move( xdgCommits ) );
 
 	handle_done_commits_xdg();
 
@@ -10468,19 +10590,6 @@ void steamcompmgr_check_xdg( bool anyVBlank )
 
 		wlserver_lock();
 		handle_presented_xdg();
-
-		// The deferred entries own their buffer lock, so dropping them releases it.
-		std::erase_if( wlserver_non_toplevel_deferred_commits(), []( auto &commit )
-		{
-			auto it = commit.connectorKey ? g_VirtualConnectorFocuses.find( *commit.connectorKey ) : g_VirtualConnectorFocuses.end();
-			const auto &timing = it == g_VirtualConnectorFocuses.end() ? s_MainTiming : it->second.Timing();
-			if ( !timing.IsVBlank() )
-				return false;
-			if ( !commit.presentation_feedbacks.empty() )
-				send_guest_presentation( commit.presentation_feedbacks, timing, { timing.predicted },
-					get_time_in_nanos(), timing.cycle, commit.sequence );
-			return true;
-		} );
 
 		wlserver_unlock();
 	}
@@ -11726,6 +11835,8 @@ steamcompmgr_main(int argc, char **argv)
 				hasRepaint = true;
 			}
 		}
+
+		discard_unpaintable_child_presentations();
 
 		if ( g_bPendingFocusInfo.exchange( false ) )
 			DumpFocusInfo();
