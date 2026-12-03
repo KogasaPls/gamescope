@@ -360,6 +360,8 @@ namespace gamescope
         void CommitLibDecor( libdecor_configuration *pConfiguration );
         void Commit();
 
+        NestedPlaneGeometry GetContentGeometry() const;
+        bool IsOnOutput() const { return !m_pOutputs.empty(); }
         bool UsesExplicitSync() const { return m_pSyncSurface && m_bHasAttachedBuffer; }
         wl_surface *GetSurface() const { return m_pSurface; }
         libdecor_frame *GetFrame() const { return m_pFrame; }
@@ -582,6 +584,7 @@ namespace gamescope
         /////////////////////
 
         virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) override;
+        bool IsVRRPresentPending( uint64_t now ) override;
 
         virtual std::optional<app_viewport::Rect> GetCaptureRegion() const override
         {
@@ -662,6 +665,7 @@ namespace gamescope
 
         void UpdateVRRRefreshRate();
         uint32_t m_uContentPlane = 0;
+        uint64_t m_ulFeedbackDeadline = 0;
 
         void RequestPresentationFeedback( uint32_t uContentPlane );
         void Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput );
@@ -1655,7 +1659,6 @@ namespace gamescope
         const app_viewport::Rect frameViewport = GetViewport();
 
         bool bNeedsFullComposite = false;
-        bool bNeedsBacking = true;
 
         if ( !m_bVisible )
         {
@@ -1699,6 +1702,7 @@ namespace gamescope
 
             if ( !bNeedsFullComposite )
             {
+                bool bNeedsBacking = true;
                 if ( pFrameInfo->layers.count() >= 1 )
                 {
                     const auto &layer = pFrameInfo->layers.get( 0 );
@@ -1772,7 +1776,7 @@ namespace gamescope
             }
         }
 
-        RequestPresentationFeedback( NestedContentPlane( m_bVisible, bNeedsFullComposite, bNeedsBacking, m_Planes[1].GetCurrentState().has_value() ) );
+        RequestPresentationFeedback( NestedContentPlane( m_Planes ) );
 
         m_PendingFeedbacks.back().composite = bNeedsFullComposite;
         // Only a single visible image has an unambiguous guest-to-host join.
@@ -1808,12 +1812,21 @@ namespace gamescope
         return 0;
     }
 
+    bool CWaylandConnector::IsVRRPresentPending( uint64_t now )
+    {
+        return now < m_ulFeedbackDeadline && m_bVisible && NestedFeedbackOnOutput( m_Planes, m_uContentPlane );
+    }
+
     void CWaylandConnector::RequestPresentationFeedback( uint32_t uContentPlane )
     {
         m_uContentPlane = uContentPlane;
         struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_Planes[m_uContentPlane].GetSurface() );
         wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
         m_PendingFeedbacks.push_back( { pFeedback, 0, false, m_Planes[uContentPlane].UsesExplicitSync() } );
+        ++m_PresentFeedback.m_uQueuedPresents;
+        // An occluded surface may receive neither a leave nor feedback until replaced.
+        // Allow a replacement after 100 ms even if the host still lists an output.
+        m_ulFeedbackDeadline = get_time_in_nanos() + 100'000'000;
 
         if ( m_PendingFeedbacks.size() > k_uMaxPendingFeedbacks )
         {
@@ -2181,6 +2194,18 @@ namespace gamescope
         return m_uFractionalScale;
     }
 
+    NestedPlaneGeometry CWaylandPlane::GetContentGeometry() const
+    {
+        // Present and the host event queue share the compositor thread.
+        if ( !m_oCurrentPlaneState || m_oCurrentPlaneState->pBuffer == m_pBackend->GetBlackFb()->GetHostBuffer() )
+            return {};
+        const auto &state = *m_oCurrentPlaneState;
+        const auto scale = state.uFractionalScale;
+        return { { WaylandScalePositionToLogical( state.nDestX, scale ), WaylandScalePositionToLogical( state.nDestY, scale ),
+                   WaylandScaleToLogical( state.nDstWidth, scale ), WaylandScaleToLogical( state.nDstHeight, scale ) },
+                 state.bOpaque, IsOnOutput() };
+    }
+
     void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb, const FrameInfo_t::Layer_t *pLayer )
     {
         // Unmapping the toplevel makes the host drop the window, and a tiling
@@ -2201,11 +2226,6 @@ namespace gamescope
                 .bOpaque     = true,
                 .uFractionalScale = GetScale(),
             };
-        }
-
-        {
-            std::unique_lock lock( m_PlaneStateLock );
-            m_oCurrentPlaneState = oState;
         }
 
         if ( oState )
@@ -2456,6 +2476,9 @@ namespace gamescope
             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
         }
+
+        std::unique_lock lock( m_PlaneStateLock );
+        m_oCurrentPlaneState = std::move( oState );
     }
 
     void CWaylandPlane::CommitLibDecor( libdecor_configuration *pConfiguration )
@@ -2523,7 +2546,7 @@ namespace gamescope
                     .nDstHeight  = int32_t( layerRect.uHeight ),
                     .eColorspace = pLayer->colorspace,
                     .pHDRMetadata = pLayer->hdr_metadata_blob,
-                    .bOpaque     = pLayer->zpos == g_zposBase,
+                    .bOpaque     = pLayer->zpos == g_zposBase || !pLayer->hasAlpha(),
                     .uFractionalScale = GetScale(),
                 }, viewport );
 
@@ -2675,6 +2698,9 @@ namespace gamescope
         auto it = std::ranges::find( m_PendingFeedbacks, proxy, &Feedback::proxy );
         if ( it != m_PendingFeedbacks.end() )
         {
+            if ( it == m_PendingFeedbacks.end() - 1 )
+                m_ulFeedbackDeadline = 0;
+            ++m_PresentFeedback.m_uCompletedPresents;
             if ( m_pBackend->m_pFrameLog )
                 fprintf( m_pBackend->m_pFrameLog.get(), "%" PRIu64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%u,%u,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
                     GetVirtualConnectorKey(), it->commitNs, result, presented, sequence, refresh, flags, it->composite, it->explicitSync,
