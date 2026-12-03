@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <array>
 
 #include "nested_content_plane.hpp"
 
@@ -28,6 +29,35 @@ TEST_CASE( "A newly attached full-cover child holds FIFO before its first enter"
 	CHECK_FALSE( gamescope::NestedFeedbackOnOutput( planes, 1 ) );
 	planes[0].entered = false;
 	CHECK_FALSE( gamescope::NestedFeedbackOnOutput( planes, 1 ) );
+}
+
+TEST_CASE( "A host mode change updates the idle content on that output", "[nested_content_plane]" )
+{
+	std::array rates{ 0, 120'000, 144'000, 60'000 };
+	auto rate = [&]( int output ) { return rates[output]; };
+	const std::array first{ 1, 2 };
+	const std::array second{ 3 };
+
+	// The content synchronizes to output 1 even though another output is faster.
+	CHECK( gamescope::NestedContentRefresh( first, 1, 0, rate ) == 120'000 );
+	rates[1] = 240'000;
+	CHECK( gamescope::NestedContentRefresh( first, 1, 1, rate ) == 240'000 );
+	CHECK( gamescope::NestedContentRefresh( second, 3, 1, rate ) == 0 );
+	CHECK( gamescope::NestedContentRefresh( first, 1, 2, rate ) == 0 );
+
+	// Before the first sync_output, or after leaving it, use an entered output.
+	CHECK( gamescope::NestedContentRefresh( first, 0, 1, rate ) == 240'000 );
+	CHECK( gamescope::NestedContentRefresh( second, 1, 3, rate ) == 60'000 );
+	CHECK( gamescope::NestedContentRefresh( second, 0, 2, rate ) == 0 );
+}
+
+TEST_CASE( "A fixed host mode changes the period before a new feedback sample", "[nested_content_plane]" )
+{
+	CHECK( gamescope::NestedHostCycleForMode( 8'333'337, 120'000, 120'000 ) == 8'333'337 );
+	CHECK( gamescope::NestedHostCycleForMode( 8'333'337, 120'000, 240'000 ) == 4'166'667 );
+	CHECK( gamescope::NestedHostCycleForMode( 8'333'337, 120'000, 0 ) == 8'333'337 );
+	CHECK( gamescope::NestedHostCycleForMode( 0, 120'000, 240'000 ) == 0 );
+	CHECK( gamescope::NestedHostCycleForMode( -1, 120'000, 240'000 ) == -1 );
 }
 
 TEST_CASE( "A small child cannot move the base window's presentation clock", "[nested_content_plane]" )
@@ -74,5 +104,18 @@ TEST_CASE( "Letterbox bars cannot be selected over visible content", "[nested_co
 	CHECK( NestedContentPlane( planes ) == 3 );
 	planes[2] = {};
 	planes[3] = {};
+	CHECK( NestedContentPlane( planes ) == 0 );
+}
+
+TEST_CASE( "Preferred color follows a fullscreen child and returns to the parent", "[nested_content_plane]" )
+{
+	Plane planes[] = { { { 0, 0, 50, 50 } }, { { 0, 0, 50, 50 } } };
+	// The host may keep the covered parent's output membership while
+	// sending preferred image description changes only to the child.
+	CHECK( NestedContentPlane( planes ) == 1 );
+	planes[0].backing = true;
+	CHECK( NestedContentPlane( planes ) == 1 );
+	planes[0].backing = false;
+	planes[1] = {};
 	CHECK( NestedContentPlane( planes ) == 0 );
 }
