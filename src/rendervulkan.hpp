@@ -18,6 +18,7 @@
 #include "main.hpp"
 
 #include "Timeline.h"
+#include "Utils/LayerCoverage.h"
 #include "gamescope_shared.h"
 #include "backend.h"
 
@@ -25,6 +26,9 @@
 
 class CVulkanCmdBuffer;
 struct wlserver_surface_ref;
+struct wlserver_child_presentation;
+struct steamcompmgr_win_t;
+struct commit_t;
 
 // 1: Fade Plane (Fade outs between switching focus)
 // 2: Video Underlay (The actual video)
@@ -320,6 +324,13 @@ struct FrameInfo_t
 	bool output8bpc;
 	EOTF outputEncodingEOTF;
 
+	// Backends which can independently omit or defer a layer report their selection.
+	struct LayerPresentation
+	{
+		uint32_t sampled = 0;
+		uint32_t retry = 0;
+	};
+	LayerPresentation *presentation = nullptr;
 	int nReservedLayers = 0;
 
 	// Maps output space onto the focused window's own space for absolute input.
@@ -355,6 +366,14 @@ struct FrameInfo_t
 		// a window painted with its surface tree, or one of its subsurfaces or
 		// popups.
 		std::shared_ptr<wlserver_surface_ref> surface;
+		std::shared_ptr<wlserver_child_presentation> childPresentation;
+
+		// Borrowed from the compositor's selection until Present returns.
+		// A timed paint can be superseded before the next normal pass.
+		steamcompmgr_win_t *timedWindow = nullptr;
+		commit_t *timedCommit = nullptr;
+
+		bool WantsPresentation() const { return childPresentation || timedCommit; }
 
 		GamescopeAppTextureColorspace colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
@@ -388,6 +407,13 @@ struct FrameInfo_t
 			return colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR ||
 				colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB ||
 				colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
+		}
+
+		gamescope::app_viewport::Rect OutputRect() const
+		{
+			return { int32_t( -offset.x ), int32_t( -offset.y ),
+				uint32_t( ceil( tex->width() / double( scale.x ) ) ),
+				uint32_t( ceil( tex->height() / double( scale.y ) ) ) };
 		}
 
 		// Reciprocal-scale error can leave the size one pixel short.
@@ -443,6 +469,27 @@ struct FrameInfo_t
 		Layer_t m_Layers[ k_nMaxLayers ];
 		int m_nCount = 0;
 	} layers;
+
+	uint32_t VisibleFeedbackLayers( const gamescope::app_viewport::Rect &viewport ) const
+	{
+		uint32_t mask = 0;
+		gamescope::LayerCoverage coverage;
+		for ( int i = layers.count(); i-- > 0; )
+		{
+			const auto &layer = layers.get( i );
+			if ( !layer.tex || layer.opacity <= 0.0f )
+				continue;
+			const auto rect = layer.OutputRect();
+			const auto clipped = gamescope::app_viewport::ClipPlaneToViewport( {
+				rect.nX, rect.nY, 0, 0, double( layer.tex->width() ), double( layer.tex->height() ),
+				int32_t( rect.uWidth ), int32_t( rect.uHeight ) }, viewport );
+			if ( clipped && coverage.Add( { clipped->nDestX, clipped->nDestY,
+				uint32_t( clipped->nDstWidth ), uint32_t( clipped->nDstHeight ) }, !layer.hasAlpha() && layer.opacity == 1.0f )
+				&& layer.WantsPresentation() )
+				mask |= 1u << i;
+		}
+		return mask;
+	}
 
 	uint32_t borderMask() const {
 		uint32_t result = 0;
@@ -511,7 +558,7 @@ gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, 
 gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
 uint32_t vulkan_get_rgb10_capture_format( void );
 
-void vulkan_present_to_window( void );
+bool vulkan_present_to_window( void );
 void vulkan_present_wait_shutdown( void );
 
 void vulkan_garbage_collect( void );
