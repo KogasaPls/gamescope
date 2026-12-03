@@ -158,6 +158,11 @@ namespace gamescope
         return GetBackend()->SupportsTearing();
     }
 
+    bool IBackendConnector::WasCompositing() const
+    {
+        return GetVBlankTimer().WasCompositing();
+    }
+
     VBlankScheduleTime CBaseBackendConnector::FrameSync()
     {
         VBlankScheduleTime schedule = GetVBlankTimer().CalcNextWakeupTime( false );

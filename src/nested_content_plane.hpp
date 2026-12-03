@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <utility>
 #include "Utils/LayerCoverage.h"
+#include "refresh_rate.h"
 
 namespace gamescope
 {
@@ -51,5 +52,30 @@ bool NestedFeedbackOnOutput( const Plane (&planes)[N], uint32_t selected )
 	// visibility. If another content plane actually became visible, let the
 	// next submission switch feedback to it immediately.
 	return std::ranges::any_of( planes, &Plane::IsOnOutput ) && NestedContentPlane( planes ) == selected;
+}
+
+// sync_output identifies the monitor whose clock actually sampled the
+// content. Until the host supplies one, keep the fastest entered mode.
+template<typename Outputs, typename GetRate>
+int32_t NestedContentRefresh( const Outputs &outputs, typename Outputs::value_type syncOutput,
+	typename Outputs::value_type changedOutput, GetRate getRate )
+{
+	if ( syncOutput && std::ranges::find( outputs, syncOutput ) != outputs.end() )
+		return !changedOutput || changedOutput == syncOutput ? getRate( syncOutput ) : 0;
+
+	if ( changedOutput && std::ranges::find( outputs, changedOutput ) == outputs.end() )
+		return 0;
+
+	int32_t rate = 0;
+	for ( auto output : outputs )
+		rate = std::max( rate, getRate( output ) );
+	return rate;
+}
+
+// Keep a measured fixed period at the same nominal rate. A mode event
+// updates that period on a rate switch, preserving a variable or unknown clock.
+inline int64_t NestedHostCycleForMode( int64_t feedbackCycle, int32_t previousRate, int32_t modeRate )
+{
+	return feedbackCycle > 0 && modeRate > 0 && modeRate != previousRate ? mHzToRefreshCycle( modeRate ) : feedbackCycle;
 }
 }
