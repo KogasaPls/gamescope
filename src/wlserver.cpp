@@ -2864,28 +2864,25 @@ bool wlserver_init( void ) {
 	return true;
 }
 
-pthread_mutex_t waylock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t waylock = PTHREAD_MUTEX_INITIALIZER;
+static thread_local bool owns_waylock = false;
 
 bool wlserver_is_lock_held(void)
 {
-	int err = pthread_mutex_trylock(&waylock);
-	if (err == 0)
-	{
-		pthread_mutex_unlock(&waylock);
-		return false;
-	}
-	return true;
+	return owns_waylock;
 }
 
 void wlserver_lock(void)
 {
 	pthread_mutex_lock(&waylock);
+	owns_waylock = true;
 }
 
 void wlserver_unlock(bool flush)
 {
     if (flush)
 	    wl_display_flush_clients(wlserver.display);
+	owns_waylock = false;
 	pthread_mutex_unlock(&waylock);
 }
 
