@@ -39,7 +39,6 @@ namespace gamescope
         // Schedule of the armed vblank pass that has not run yet, if any.
         std::optional<VBlankScheduleTime> GetArmedSchedule();
         uint64_t VRRWakeupOffset( uint64_t *pulDrawTime = nullptr, uint64_t *pulRedZone = nullptr ) const;
-        bool IsVRRFlipReady() const;
 
         VBlankScheduleTime CalcNextWakeupTime( bool bPreemptive );
         void Reschedule();
