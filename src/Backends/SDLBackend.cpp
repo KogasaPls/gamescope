@@ -351,10 +351,11 @@ namespace gamescope
 	{
 		std::scoped_lock lock{ m_pBackend->GetPresentMutex() };
 
-		// Hidden windows can strand FIFO frame callbacks.
+		// The show event forces a repaint. Preserve feedback until then,
+		// without polling a hidden window at every refresh.
 		const uint32_t uShowSerial = m_pBackend->GetShowSerial();
 		if ( !uShowSerial )
-			return 0;
+			return -EACCES;
 
 		if ( uShowSerial != m_uPresentedShowSerial )
 		{
@@ -371,7 +372,7 @@ namespace gamescope
 		if ( !oCompositeResult )
 			return -EINVAL;
 
-		vulkan_present_to_window();
+		const bool bPresented = vulkan_present_to_window();
 
 		// TODO: Hook up PresentationFeedback.
 
@@ -382,7 +383,7 @@ namespace gamescope
 		GetVBlankTimer().UpdateWasCompositing( true );
 		GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
 
-		return 0;
+		return bPresented ? 0 : -EAGAIN;
 	}
 
 	void CSDLConnector::SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info )
