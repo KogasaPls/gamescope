@@ -306,7 +306,8 @@ struct FrameInfo_t
 	bool allowVRR;
 	// Content identical to the previous present, eg. an adaptive sync idle hold.
 	bool bRepeatFrame;
-	uint64_t ulTimedPaintWake = 0;
+	// Wake for a paint triggered independently of the shared vblank.
+	uint64_t ulPaintWake = 0;
 	// Set for a newly painted base window with an identified guest attachment.
 	struct GuestFrameTiming
 	{
