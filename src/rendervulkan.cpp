@@ -3236,7 +3236,7 @@ void vulkan_update_swapchain_hdr_metadata( VulkanOutput_t *pOutput )
 	g_device.vk.SetHdrMetadataEXT(g_device.device(), 1, &g_output.swapChain, &metadata);
 }
 
-void vulkan_present_to_window( void )
+bool vulkan_present_to_window( void )
 {
 	static uint64_t s_lastPresentId = 0;
 
@@ -3257,6 +3257,10 @@ void vulkan_present_to_window( void )
 		// is to recreate the swapchain.
 		g_output.swapchainHDRMetadata = nullptr;
 		vulkan_remake_swapchain();
+		while ( !acquire_next_image() )
+			vulkan_remake_swapchain();
+		// The rendered image belonged to the retired swapchain.
+		return false;
 	}
 
 
@@ -3274,7 +3278,8 @@ void vulkan_present_to_window( void )
 		.pImageIndices = &g_output.nOutImage,
 	};
 
-	if ( g_device.vk.QueuePresentKHR( g_device.queue(), &presentInfo ) == VK_SUCCESS )
+	const VkResult result = g_device.vk.QueuePresentKHR( g_device.queue(), &presentInfo );
+	if ( result == VK_SUCCESS )
 	{
 		g_currentPresentWaitId = presentId;
 		g_currentPresentWaitId.notify_all();
@@ -3284,6 +3289,7 @@ void vulkan_present_to_window( void )
 
 	while ( !acquire_next_image() )
 		vulkan_remake_swapchain();
+	return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
 }
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size)
