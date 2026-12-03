@@ -156,7 +156,11 @@ namespace gamescope
     struct BackendPresentFeedback
     {
     public:
-        uint64_t CurrentPresentsInFlight() const { return TotalPresentsQueued() - TotalPresentsCompleted(); }
+        uint64_t CurrentPresentsInFlight() const
+        {
+            const uint64_t completed = TotalPresentsCompleted();
+            return TotalPresentsQueued() - completed;
+        }
 
         // Across the lifetime of the backend.
         uint64_t TotalPresentsQueued() const { return m_uQueuedPresents.load(); }
@@ -206,6 +210,8 @@ namespace gamescope
         virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) = 0;
         virtual VBlankScheduleTime FrameSync() = 0;
         virtual BackendPresentFeedback& PresentationFeedback() = 0;
+        // A connector may stop waiting for an unsampled host surface to make progress.
+        virtual bool IsVRRPresentPending( uint64_t now ) { return PresentationFeedback().CurrentPresentsInFlight() != 0; }
 
         virtual uint64_t GetVirtualConnectorKey() const = 0;
 
