@@ -107,7 +107,9 @@
 #include "x11_selection_requests.hpp"
 #include "Utils/Process.h"
 #include "Utils/PresentTiming.h"
+#include "Utils/OutputTiming.h"
 #include "Utils/CommitQueue.h"
+#include "window_layer.hpp"
 
 #include "wlr_begin.hpp"
 #include "wlr/types/wlr_pointer_constraints_v1.h"
@@ -354,7 +356,7 @@ gamescope::ConVar<bool> cv_upscale_preemptive( "upscale_preemptive", true, "Allo
 gamescope::ConVar<bool> cv_upscale_preemptive_debug_force_sync( "upscale_preemptive_debug_force_sync", false, "Force synchronize pre-emptive upscaling" );
 
 uint64_t g_SteamCompMgrLimitedAppRefreshCycle = 16'666'666;
-uint64_t g_SteamCompMgrAppRefreshCycle = 16'666'666;
+static gamescope::OutputTiming s_MainTiming;
 
 static const gamescope_color_mgmt_t k_ScreenshotColorMgmt =
 {
@@ -1083,6 +1085,8 @@ struct BaseLayerInfo_t
 	AlphaBlendingMode_t eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
 };
 
+using gamescope::WindowLayer;
+
 struct global_focus_t : public focus_t
 {
 	steamcompmgr_win_t	  	 		*keyboardFocusWindow;
@@ -1102,6 +1106,11 @@ struct global_focus_t : public focus_t
 	unsigned int uFadeOutStartTime = 0;
 	bool bPendingFade = false;
 	bool bPresentRetryPending = false;
+	bool baseRepaint = false;
+	bool overlayRepaint = false;
+	bool cursorRepaint = false;
+	int ignoredOverlayRepaints = 0;
+	uint64_t lastContentPaint = 0;
 	bool bNestedTimedBase = false;
 	bool bNestedTimedOverlay = false;
 	GamescopeUpscaleFilter eActiveUpscaler = GamescopeUpscaleFilter::LINEAR;
@@ -1114,10 +1123,25 @@ struct global_focus_t : public focus_t
 
 	gamescope::VirtualConnectorKey_t ulVirtualFocusKey = 0;
 	std::shared_ptr<gamescope::IBackendConnector> pVirtualConnector;
+	std::optional<gamescope::OutputTiming> nestedTiming;
+
+	const gamescope::OutputTiming &Timing() const { return nestedTiming ? *nestedTiming : s_MainTiming; }
 
 	gamescope::IBackendConnector *GetConnector() const
 	{
 		return pVirtualConnector ? pVirtualConnector.get() : GetBackend()->GetCurrentConnector();
+	}
+
+	WindowLayer LayerFor( const steamcompmgr_win_t *w ) const
+	{
+		return gamescope::WindowLayerFor( *this, w, HeldCommits[ HELD_COMMIT_BASE ] != nullptr );
+	}
+
+	bool RepaintsOverlay( WindowLayer layer ) const
+	{
+		// Let a performance overlay ride the game's VRR flips.
+		return layer == WindowLayer::Overlay ||
+			( layer == WindowLayer::ExternalOverlay && GetConnector() && !Timing().vrr );
 	}
 
 	gamescope::INestedHints *GetNestedHints()
@@ -1128,10 +1152,34 @@ struct global_focus_t : public focus_t
 };
 
 std::unordered_map<gamescope::VirtualConnectorKey_t, global_focus_t> g_VirtualConnectorFocuses;
-static gamescope::IBackendConnector *window_connector( steamcompmgr_win_t *w )
+static global_focus_t *window_focus( steamcompmgr_win_t *w )
 {
 	auto iter = g_VirtualConnectorFocuses.find( w->GetVirtualConnectorKey( gamescope::cv_backend_virtual_connector_strategy ) );
-	return iter != g_VirtualConnectorFocuses.end() ? iter->second.GetConnector() : nullptr;
+	auto *nominal = iter != g_VirtualConnectorFocuses.end() ? &iter->second : nullptr;
+	if ( nominal && ( g_VirtualConnectorFocuses.size() == 1 || nominal->LayerFor( w ) != WindowLayer::Absent ) )
+		return nominal;
+
+	// Menus and decorations can be painted on a connector their window does
+	// not own. Pick a stable clock when a layer is shared by several outputs.
+	global_focus_t *owner = nullptr;
+	for ( auto &[key, focus] : g_VirtualConnectorFocuses )
+	{
+		if ( focus.LayerFor( w ) != WindowLayer::Absent && ( !owner || key < owner->ulVirtualFocusKey ) )
+			owner = &focus;
+	}
+	return owner ? owner : nominal;
+}
+
+static const gamescope::OutputTiming &window_timing( steamcompmgr_win_t *w )
+{
+	auto *focus = window_focus( w );
+	return focus ? focus->Timing() : s_MainTiming;
+}
+
+static gamescope::IBackendConnector *window_connector( steamcompmgr_win_t *w )
+{
+	auto *focus = window_focus( w );
+	return focus ? focus->GetConnector() : nullptr;
 }
 
 global_focus_t *GetCurrentFocus()
@@ -3062,17 +3110,6 @@ static bool is_fading_out( const global_focus_t *pFocus )
 	return pFocus->uFadeOutStartTime || pFocus->bPendingFade;
 }
 
-static bool is_any_focus_fading_out()
-{
-	for ( const auto &iter : g_VirtualConnectorFocuses )
-	{
-		if ( is_fading_out( &iter.second ) )
-			return true;
-	}
-
-	return false;
-}
-
 struct TouchMapping
 {
 	vec2_t scale;
@@ -3364,7 +3401,7 @@ gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
 
 // False when this connector needs to retry the frame at the next vblank.
 static bool
-paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t timedWake )
+paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t paintWake )
 {
 	if ( !pFocus )
 		return false;
@@ -3436,7 +3473,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t timed
 	frameInfo.outputEncodingEOTF = g_ColorMgmt.pending.outputEncodingEOTF;
 	frameInfo.allowVRR = cv_adaptive_sync;
 	frameInfo.bRepeatFrame = bRepeatFrame;
-	frameInfo.ulTimedPaintWake = timedWake;
+	frameInfo.ulPaintWake = paintWake;
 	frameInfo.bFadingOut = fadingOut;
 	frameInfo.eUpscaleFilter = pFocus->eUpscaleFilter;
 	frameInfo.eUpscaleScaler = pFocus->eUpscaleScaler;
@@ -5854,7 +5891,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		bool bDoFade = win_has_game_id( pFocus->focusWindow );
 
-		if ( g_FadeOutDuration != 0 && !g_bFirstFrame && bDoFade )
+		if ( g_FadeOutDuration != 0 && !g_bFirstFrame && bDoFade && pFocus->HeldCommits[ HELD_COMMIT_BASE ] )
 		{
 			if ( pFocus->HeldCommits[ HELD_COMMIT_FADE ] == nullptr )
 			{
@@ -7490,7 +7527,8 @@ static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
 	wlr_surface *current_surface = w->current_surface();
-	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
+	const auto &timing = window_timing( w );
+	if ( timing.IsVBlank() && current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
 	{
 		// TODO: Look into making this _RAW
 		// wlroots, seems to just use normal MONOTONIC
@@ -7504,8 +7542,8 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 
 		// Step from the schedule a pass met, so wakeup latency does not accumulate into the limited rate.
 		const uint64_t ulNow = timespec_to_nanos( now );
-		const uint64_t ulSchedule = w->last_commit_first_latch_time + g_SteamCompMgrLimitedAppRefreshCycle;
-		const bool bOnSchedule = ulNow + k_ulVRRScheduleFudge >= ulSchedule && ulNow < ulSchedule + g_SteamCompMgrAppRefreshCycle;
+		const uint64_t ulSchedule = w->last_commit_first_latch_time + timing.limitedCycle;
+		const bool bOnSchedule = ulNow + k_ulVRRScheduleFudge >= ulSchedule && ulNow < ulSchedule + timing.cycle;
 		w->last_commit_first_latch_time = bOnSchedule ? ulSchedule : ulNow;
 
 		// Acknowledge commit once.
@@ -7539,79 +7577,54 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 	}
 }
 
-static std::optional<uint64_t> s_oLowestFPSLimitScheduleVRR;
+static std::optional<uint64_t> s_oNextPacingWake;
 
-static bool steamcompmgr_vrr_holds_fifo_latch( steamcompmgr_win_t *w, uint64_t now )
+static void schedule_pacing_wake( uint64_t time )
 {
-	auto *connector = window_connector( w );
-	if ( !connector || !connector->IsVRRActive() )
+	if ( !s_oNextPacingWake || time < *s_oNextPacingWake )
+		s_oNextPacingWake = time;
+}
+
+static bool steamcompmgr_vrr_holds_fifo_latch( steamcompmgr_win_t *w, const gamescope::OutputTiming &timing, uint64_t now )
+{
+	if ( !timing.vrr )
 		return false;
 
 	// Holding just the paint lets a second FIFO latch replace the first inside Gamescope.
-	if ( GetBackend()->UsesVirtualConnectors() && connector->IsVRRPresentPending( now ) )
+	auto *connector = window_connector( w );
+	if ( connector && connector->GetHostPresentationClock() && connector->IsVRRPresentPending( now ) )
 		return true;
 
-	const auto oWake = gamescope::VRRFifoLatchWait( now, w->last_fifo_latch_time, g_SteamCompMgrAppRefreshCycle, k_ulVRRScheduleFudge );
+	const auto oWake = gamescope::VRRFifoLatchWait( now, w->last_fifo_latch_time, timing.cycle, k_ulVRRScheduleFudge );
 	if ( !oWake )
 		return false;
 
-	if ( !s_oLowestFPSLimitScheduleVRR || *oWake < *s_oLowestFPSLimitScheduleVRR )
-		s_oLowestFPSLimitScheduleVRR = oWake;
+	schedule_pacing_wake( *oWake );
 	return true;
 }
 
-// Display vblank index of the previous vblank pass. The limiter opens when a pass crosses a divisor boundary.
-static uint64_t s_ulPrevVBlankIdx = 0;
-
-static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vblank_idx, steamcompmgr_win_t *w = nullptr, uint64_t now = 0 )
+static bool steamcompmgr_should_vblank_window( steamcompmgr_win_t *w, const gamescope::OutputTiming &timing, uint64_t now )
 {
-	bool bSendCallback = true;
-
-	int nRefreshHz = gamescope::ConvertmHzToHz( g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh );
-	int nTargetFPS = g_nSteamCompMgrTargetFPS;
-
-	if ( GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->IsVRRActive() )
+	if ( !timing.IsVBlank() || !g_nSteamCompMgrTargetFPS || !steamcompmgr_window_should_limit_fps( w ) )
+		return timing.IsVBlank();
+	if ( !timing.vrr )
 	{
-		bool bCloseEnough = std::abs( g_nSteamCompMgrTargetFPS - nRefreshHz ) < 2;
-
-		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && w && !bCloseEnough )
-		{
-			uint64_t schedule = w->last_commit_first_latch_time + g_SteamCompMgrLimitedAppRefreshCycle;
-
-			if ( now + k_ulVRRScheduleFudge < schedule )
-			{
-				bSendCallback = false;
-
-				if ( !s_oLowestFPSLimitScheduleVRR )
-					s_oLowestFPSLimitScheduleVRR = schedule;
-				else
-					s_oLowestFPSLimitScheduleVRR = std::min( *s_oLowestFPSLimitScheduleVRR, schedule );
-			}
-		}
+		const int hz = gamescope::ConvertmHzToHz( gamescope::RefreshCycleTomHz( timing.cycle ) );
+		const uint64_t divisor = timing.limitedCycle / timing.cycle;
+		return hz <= g_nSteamCompMgrTargetFPS || timing.index / divisor != timing.previousIndex / divisor;
 	}
-	else
+	if ( auto due = timing.VRRLimiterWake( w->last_commit_first_latch_time, now, k_ulVRRScheduleFudge ) )
 	{
-		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && nRefreshHz > nTargetFPS )
-		{
-			int nVblankDivisor = nRefreshHz / nTargetFPS;
-
-			if ( vblank_idx / nVblankDivisor == s_ulPrevVBlankIdx / nVblankDivisor )
-				bSendCallback = false;
-		}
+		schedule_pacing_wake( *due );
+		return false;
 	}
-
-	return bSendCallback;
-}
-
-static bool steamcompmgr_should_vblank_window( steamcompmgr_win_t *w, uint64_t vblank_idx, uint64_t now )
-{
-	return steamcompmgr_should_vblank_window( steamcompmgr_window_should_limit_fps( w ), vblank_idx, w, now );
+	return true;
 }
 
 static void
-steamcompmgr_latch_frame_done( steamcompmgr_win_t *w, uint64_t vblank_idx, uint64_t now )
+steamcompmgr_latch_frame_done( steamcompmgr_win_t *w, uint64_t now )
 {
-	if ( steamcompmgr_should_vblank_window( w, vblank_idx, now ) )
+	if ( steamcompmgr_should_vblank_window( w, window_timing( w ), now ) )
 	{
 		w->unlockedForFrameCallback = true;
 	}
@@ -8678,27 +8691,18 @@ register_systray(xwayland_ctx_t *ctx)
 	XSetSelectionOwner(ctx->dpy, net_system_tray, ctx->ourWindow, 0);
 }
 
-// Scanout the next latch lands on. Written once per steamcompmgr loop
-// iteration, before any done commit is handled.
-static uint64_t s_PredictedPresentTime = 0;
-static uint64_t s_PredictedTearingPresentTime = 0;
-// Vblank spacing of those predictions, zero under VRR.
-static uint64_t s_PredictedRefreshGrid = 0;
-static uint32_t s_PredictedRefreshRateMilliHz = 0;
-
-static uint64_t predicted_present_time( steamcompmgr_win_t *w, const commit_t &commit )
+static uint64_t predicted_present_time( steamcompmgr_win_t *w, const commit_t &commit, const gamescope::OutputTiming &timing )
 {
 	if ( !commit.async || !cv_tearing_enabled )
-		return s_PredictedPresentTime;
+		return timing.predicted;
 
 	auto *pConnector = window_connector( w );
-	return pConnector && pConnector->SupportsTearing() ? s_PredictedTearingPresentTime : s_PredictedPresentTime;
+	return pConnector && pConnector->SupportsTearing() ? timing.tearing : timing.predicted;
 }
 
-static uint64_t window_refresh_cycle( steamcompmgr_win_t *w )
+static uint64_t window_refresh_cycle( steamcompmgr_win_t *w, const gamescope::OutputTiming &timing )
 {
-	return g_nSteamCompMgrTargetFPS && steamcompmgr_window_should_limit_fps( w )
-		? g_SteamCompMgrLimitedAppRefreshCycle : g_SteamCompMgrAppRefreshCycle;
+	return g_nSteamCompMgrTargetFPS && steamcompmgr_window_should_limit_fps( w ) ? timing.limitedCycle : timing.cycle;
 }
 
 // This absolute timer wakes the commit queues without generating a virtual vblank.
@@ -8710,9 +8714,9 @@ static gamescope::CTimerFunction g_NestedPresentTimer{ []
 }};
 
 static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, const commit_t &commit,
-	uint64_t now, uint64_t vblankIdx, bool &nestedTarget )
+	uint64_t now, const gamescope::OutputTiming &timing, bool &nestedTarget )
 {
-	const uint64_t predicted = predicted_present_time( w, commit );
+	const uint64_t predicted = predicted_present_time( w, commit, timing );
 	const bool first = !entry.earliestLatchTime;
 	if ( first )
 	{
@@ -8726,7 +8730,7 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 	}
 
 	// Only FIFO is paced by the limiter, mailbox frames can land on any vblank.
-	const uint64_t cycle = entry.fifo ? window_refresh_cycle( w ) : g_SteamCompMgrAppRefreshCycle;
+	const uint64_t cycle = entry.fifo ? window_refresh_cycle( w, timing ) : timing.cycle;
 	if ( !entry.desiredPresentTime )
 		return false;
 
@@ -8740,7 +8744,10 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 		{
 			// Shared overlays may appear on more than the nominal connector.
 			for ( const auto &[key, focus] : g_VirtualConnectorFocuses )
-				nearestCycle = std::min( nearestCycle, GetBackend()->GetUntimedHostRefreshCycle( focus.GetConnector() ).value_or( 0 ) );
+			{
+				if ( focus.LayerFor( w ) != WindowLayer::Absent )
+					nearestCycle = std::min( nearestCycle, GetBackend()->GetUntimedHostRefreshCycle( focus.GetConnector() ).value_or( 0 ) );
+			}
 		}
 		const uint64_t target = gamescope::PresentTargetThreshold( entry.desiredPresentTime, entry.timingFlags, nearestCycle );
 		if ( now >= target )
@@ -8750,37 +8757,37 @@ static bool hold_done_commit( CommitDoneEntry_t &entry, steamcompmgr_win_t *w, c
 			g_NestedPresentTimer.ArmTimer( target );
 			s_ulNestedTargetWake = target;
 		}
-		if ( entry.fifo && s_PredictedRefreshGrid && *hostCycle &&
-		     ( cycle == g_SteamCompMgrAppRefreshCycle || gamescope::PresentTargetReached( target, predicted,
-		         entry.presentAnchor, entry.presentAnchorGrid, s_PredictedRefreshGrid, s_PredictedRefreshRateMilliHz ) ) )
-			entry.nestedFifoLatch = { vblankIdx, w->last_fifo_latch_time };
+		if ( entry.fifo && timing.grid && *hostCycle &&
+		     ( cycle == timing.cycle || gamescope::PresentTargetReached( target, predicted,
+		         entry.presentAnchor, entry.presentAnchorGrid, timing.grid, timing.gridRate ) ) )
+			entry.nestedFifoLatch = { timing.index, w->last_fifo_latch_time };
 		return true;
 	}
 
 	const uint64_t target = gamescope::PresentTargetThreshold( entry.desiredPresentTime, entry.timingFlags, cycle );
-	if ( gamescope::PresentTargetReached( target, predicted, entry.presentAnchor, entry.presentAnchorGrid, s_PredictedRefreshGrid, s_PredictedRefreshRateMilliHz ) )
+	if ( gamescope::PresentTargetReached( target, predicted, entry.presentAnchor, entry.presentAnchorGrid, timing.grid, timing.gridRate ) )
 		return false;
 
 	// A pass that does not hold latches the commit, so log only the first.
 	if ( first )
 		present_timing_log.debugf( "hold commit %lu until %lu, next scanout %lu", entry.commitID, target, predicted );
 
-	if ( !s_PredictedRefreshGrid )
+	if ( !timing.grid )
 	{
 		auto wake = gamescope::PresentTargetWake( target, GetVBlankTimer().VRRWakeupOffset() );
-		if ( wake && ( !s_oLowestFPSLimitScheduleVRR || *wake < *s_oLowestFPSLimitScheduleVRR ) )
-			s_oLowestFPSLimitScheduleVRR = wake;
+		if ( wake )
+			schedule_pacing_wake( *wake );
 	}
 	return true;
 }
 
-static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_win_t *w, CommitDoneEntry_t &entry, uint64_t now, uint64_t vblankIdx, bool vblank )
+static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_win_t *w, CommitDoneEntry_t &entry, uint64_t now, const gamescope::OutputTiming &timing )
 {
 	const auto [status, selected] = gamescope::CommitQueue::Select( w->commit_queue, entry.commitID );
 	if ( status != gamescope::CommitQueue::SelectionResult::Ready )
 		return status;
 	bool nestedTarget = false;
-	if ( hold_done_commit( entry, w, **selected, now, vblankIdx, nestedTarget ) )
+	if ( hold_done_commit( entry, w, **selected, now, timing, nestedTarget ) )
 		return gamescope::CommitQueue::SelectionResult::Blocked;
 
 	(*selected)->done = true;
@@ -8807,81 +8814,40 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	for ( auto &iter : g_VirtualConnectorFocuses )
 	{
 		global_focus_t *pFocus = &iter.second;
-		bool baseRepaint = false, overlayRepaint = false;
-
-		// If this is an overlay that we're presenting, repaint
-		if ( w == pFocus->overlayWindow && w->opacity != TRANSLUCENT )
-		{
-			overlayRepaint = true;
-		}
-
-		if ( w == pFocus->notificationWindow && w->opacity != TRANSLUCENT )
-		{
-			overlayRepaint = true;
-		}
-
-		// matt: the performance overlay in Steam will interfere with VRR if we let this repaint.
-		// This has been broken since the logic for external overlay repaints was moved out of
-		// outdatedInteractiveFocus. It can cause displays to jump between the focused app's
-		// refresh rate and the maximum panel refresh rate when presenting any type of overlay,
-		// creating noticeable VRR flicker in the process.
-		// TODO: fix this properly for all overlays, including Steam notifications and QAM
-		// HACK: If VRR is active, prevent external overlays, i.e. mangoapp, from repainting the base plane
-		if ( ( w == pFocus->externalOverlayWindow && w->opacity != TRANSLUCENT ) &&
-		     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
-		{
-			overlayRepaint = true;
-		}
-
-		// If this is the main plane, repaint
-		if ( w == pFocus->focusWindow && !w->isSteamStreamingClient )
+		const auto layer = pFocus->LayerFor( w );
+		const bool baseRepaint = layer == WindowLayer::Base && !w->isSteamStreamingClient;
+		const bool overlayRepaint = pFocus->RepaintsOverlay( layer );
+		if ( baseRepaint )
 		{
 			if ( !cv_paint_debug_pause_base_plane )
 				pFocus->HeldCommits[ HELD_COMMIT_BASE ] = (*selected);
-			baseRepaint = true;
-
-			pFocus->pFocusWindowEngine = w->engineName;
-			pFocus->nFocusWindowPid = w->pid;
+			if ( w == pFocus->focusWindow )
+			{
+				pFocus->pFocusWindowEngine = w->engineName;
+				pFocus->nFocusWindowPid = w->pid;
+			}
 		}
 
-		if ( w == pFocus->overrideWindow ||
-			 gamescope::Algorithm::Contains( pFocus->overrideUnderlayWindows, w ) ||
-			 gamescope::Algorithm::Contains( pFocus->decorationWindows, w ) )
-		{
-			overlayRepaint = true;
-		}
-
-		if ( w->isSteamStreamingClientVideo && pFocus->focusWindow && pFocus->focusWindow->isSteamStreamingClient )
-		{
-			if ( !cv_paint_debug_pause_base_plane )
-				pFocus->HeldCommits[ HELD_COMMIT_BASE ] = (*selected);
-			baseRepaint = true;
-		}
-
-		if ( nestedTarget && !vblank && s_PredictedRefreshGrid &&
+		if ( nestedTarget && !pFocus->Timing().IsVBlank() && pFocus->Timing().grid &&
 		     GetBackend()->GetUntimedHostRefreshCycle( pFocus->GetConnector() ).value_or( 0 ) )
 		{
-			nestedTimedPaint |= baseRepaint || overlayRepaint;
+			if ( &pFocus->Timing() == &timing )
+				nestedTimedPaint |= baseRepaint || overlayRepaint;
 			pFocus->bNestedTimedBase |= baseRepaint;
 			pFocus->bNestedTimedOverlay |= overlayRepaint;
 		}
 		else
 		{
-			if ( baseRepaint )
-				hasRepaint = true;
-			if ( overlayRepaint )
-				hasRepaintNonBasePlane = true;
+			pFocus->baseRepaint |= baseRepaint;
+			pFocus->overlayRepaint |= overlayRepaint;
 		}
 	}
 
-	const auto &schedule = g_SteamCompMgrVBlankTime.schedule;
-	const uint64_t grid = nestedTimedPaint && schedule.ulRefreshCycle ? schedule.ulRefreshCycle : s_PredictedRefreshGrid;
-	const auto estimate = gamescope::LatchPresentEstimate( predicted_present_time( w, **selected ),
-		nestedTimedPaint, now, schedule.ulTargetVBlank, grid );
+	const auto estimate = timing.LatchEstimate( now, predicted_present_time( w, **selected, timing ), nestedTimedPaint );
 	(*selected)->present_estimate = estimate;
 	(*selected)->earliest_present_time = nestedTimedPaint ? std::min( entry.earliestPresentTime, estimate.time ) : entry.earliestPresentTime;
 	if ( entry.route )
-		entry.route->source_anchor.Latch( entry.timingFlags, estimate.time, grid );
+		entry.route->source_anchor.Latch( entry.timingFlags, estimate.time, timing.grid );
 
 	if ( w->outdatedInteractiveFocus )
 	{
@@ -8894,17 +8860,17 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	return gamescope::CommitQueue::SelectionResult::Ready;
 }
 
-static bool can_resume_nested_fifo( const CommitDoneEntry_t &entry, steamcompmgr_win_t *w, uint64_t pass, bool vblank )
+static bool can_resume_nested_fifo( const CommitDoneEntry_t &entry, steamcompmgr_win_t *w, const gamescope::OutputTiming &timing )
 {
-	if ( vblank || !s_PredictedRefreshGrid || entry.nestedFifoLatch.pass != pass )
+	if ( timing.IsVBlank() || !timing.grid || entry.nestedFifoLatch.pass != timing.index )
 		return false;
 	const auto hostCycle = GetBackend()->GetUntimedHostRefreshCycle( window_connector( w ) );
-	return entry.nestedFifoLatch.CanResume( pass, w->last_fifo_latch_time, hostCycle.value_or( 0 ) );
+	return entry.nestedFifoLatch.CanResume( timing.index, w->last_fifo_latch_time, hostCycle.value_or( 0 ) );
 }
 
 // Xwayland and XDG use the same FIFO and presentation-time admission rules.
 template <typename FindWindow>
-static void handle_done_commits( CommitDoneList_t &queue, bool vblank, uint64_t vblank_idx, FindWindow find_window )
+static void handle_done_commits( CommitDoneList_t &queue, FindWindow find_window )
 {
 	std::lock_guard<std::mutex> lock( queue.listCommitsDoneLock );
 
@@ -8924,31 +8890,32 @@ static void handle_done_commits( CommitDoneList_t &queue, bool vblank, uint64_t 
 			continue;
 
 		// Only pace windows the FPS limiter covers.
-		const bool entry_vblank = vblank && steamcompmgr_should_vblank_window( entry_win, vblank_idx, now );
+		const auto &timing = window_timing( entry_win );
+		const bool entry_vblank = steamcompmgr_should_vblank_window( entry_win, timing, now );
 
-		if ( entry.fifo && ( ( !entry_vblank && !can_resume_nested_fifo( entry, entry_win, vblank_idx, vblank ) ) ||
-		     fifo_win_seqs.count( entry.winSeq ) || steamcompmgr_vrr_holds_fifo_latch( entry_win, now ) ) )
+		if ( entry.fifo && ( ( !entry_vblank && !can_resume_nested_fifo( entry, entry_win, timing ) ) ||
+		     fifo_win_seqs.count( entry.winSeq ) || steamcompmgr_vrr_holds_fifo_latch( entry_win, timing, now ) ) )
 		{
 			commits_before_their_time.push_back( entry );
 			continue;
 		}
 
-		const auto result = handle_done_commit( entry_win, entry, now, vblank_idx, vblank );
+		const auto result = handle_done_commit( entry_win, entry, now, timing );
 		if ( result == gamescope::CommitQueue::SelectionResult::Blocked )
 			commits_before_their_time.push_back( entry );
 		else if ( result == gamescope::CommitQueue::SelectionResult::Ready && entry.fifo )
 		{
 			fifo_win_seqs.insert(entry.winSeq);
-			entry_win->last_fifo_latch_time = gamescope::VRRFifoLatchTime( now, entry_win->last_fifo_latch_time, g_SteamCompMgrAppRefreshCycle, k_ulVRRScheduleFudge );
+			entry_win->last_fifo_latch_time = gamescope::VRRFifoLatchTime( now, entry_win->last_fifo_latch_time, timing.cycle, k_ulVRRScheduleFudge );
 		}
 	}
 
 	queue.listCommitsDone.swap( commits_before_their_time );
 }
 
-void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vblank_idx )
+void handle_done_commits_xwayland( xwayland_ctx_t *ctx )
 {
-	handle_done_commits( *ctx->doneCommits, vblank, vblank_idx, [ctx]( uint64_t seq ) -> steamcompmgr_win_t *
+	handle_done_commits( *ctx->doneCommits, [ctx]( uint64_t seq ) -> steamcompmgr_win_t *
 	{
 		for ( auto *w = ctx->list; w; w = w->xwayland().next )
 			if ( w->seq == seq )
@@ -8957,9 +8924,9 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 	} );
 }
 
-void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
+void handle_done_commits_xdg()
 {
-	handle_done_commits( *g_steamcompmgr_xdg_done_commits, vblank, vblank_idx, []( uint64_t seq ) -> steamcompmgr_win_t *
+	handle_done_commits( *g_steamcompmgr_xdg_done_commits, []( uint64_t seq ) -> steamcompmgr_win_t *
 	{
 		for ( const auto &w : g_steamcompmgr_xdg_wins )
 			if ( w->seq == seq )
@@ -8988,20 +8955,23 @@ static bool has_legacy_mangoapp_reader()
 // A ready image can wake the VRR loop between timer ticks. The last timer
 // target can then precede the image, and wp_presentation v1 has no fixed interval.
 static void send_guest_presentation( std::vector<wlserver_presentation_feedback_ref> &feedbacks,
-	gamescope::PresentEstimate estimate, uint64_t latch, uint64_t refreshCycle, uint64_t sequence )
+	const gamescope::OutputTiming &timing, gamescope::PresentEstimate estimate, uint64_t latch, uint64_t refreshCycle, uint64_t sequence )
 {
-	const bool fixed = s_PredictedRefreshGrid != 0;
 	wlserver_presentation_feedback_presented( feedbacks,
-		estimate.GuestTime( fixed, g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, latch ),
-		fixed ? refreshCycle : 0, sequence );
+		estimate.GuestTime( timing.grid, timing.fired.ulTargetVBlank, latch ),
+		timing.grid ? refreshCycle : 0, sequence );
 }
 
 void handle_presented_for_window( steamcompmgr_win_t* w )
 {
 	// wlserver_lock is held.
 
-	uint64_t refresh_cycle = window_refresh_cycle( w );
-	uint64_t refresh_interval = s_PredictedRefreshGrid ? g_SteamCompMgrAppRefreshCycle : UINT64_MAX;
+	const auto &timing = window_timing( w );
+	if ( !timing.IsVBlank() )
+		return;
+
+	uint64_t refresh_cycle = window_refresh_cycle( w, timing );
+	uint64_t refresh_interval = timing.grid ? timing.cycle : UINT64_MAX;
 
 	commit_t *lastCommit = get_window_last_done_commit_peek(w);
 	if (lastCommit)
@@ -9025,7 +8995,7 @@ void handle_presented_for_window( steamcompmgr_win_t* w )
 			lastCommit->present_estimate.time, lastCommit->earliest_present_time, lastCommit->earliest_latch_time );
 		if ( !lastCommit->presentation_feedbacks.empty() )
 		{
-			send_guest_presentation( lastCommit->presentation_feedbacks,
+			send_guest_presentation( lastCommit->presentation_feedbacks, timing,
 				lastCommit->present_estimate, lastCommit->latch_time,
 				refresh_cycle, ++w->presentation_sequence );
 		}
@@ -9582,18 +9552,15 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 
 static struct wlr_surface *surface_commit_root( struct wlr_surface *surface )
 {
-	if ( !surface )
-		return nullptr;
-
-	while ( struct wlr_xdg_surface *xdgSurface = wlr_xdg_surface_try_from_wlr_surface( surface ) )
+	while ( surface )
 	{
-		if ( xdgSurface->role != WLR_XDG_SURFACE_ROLE_POPUP )
+		surface = wlr_surface_get_root_surface( surface );
+		auto *xdg = surface ? wlr_xdg_surface_try_from_wlr_surface( surface ) : nullptr;
+		if ( !xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP )
 			break;
-
-		surface = xdgSurface->popup->parent;
+		surface = xdg->popup->parent;
 	}
-
-	return wlr_surface_get_root_surface( surface );
+	return surface;
 }
 
 static void check_new_non_toplevel_res()
@@ -9626,14 +9593,32 @@ static void check_new_non_toplevel_res()
 				if ( commit.root && xdg_win->xdg().surface.main_surface == commit.root )
 				{
 					pRootWin = xdg_win.get();
-					xdg_win->receivedDoneCommit = true;
-					xdg_win->childCommitCount++;
 					break;
 				}
 			}
 
-			if ( !entry.presentation_feedbacks.empty() && pRootWin )
-				commit.sequence = ++pRootWin->presentation_sequence;
+			for ( size_t i = 0; commit.root && !pRootWin; ++i )
+			{
+				auto *server = wlserver_get_xwayland_server( i );
+				if ( !server )
+					break;
+				pRootWin = find_win( server->ctx.get(), commit.root );
+			}
+			if ( pRootWin )
+			{
+				pRootWin->receivedDoneCommit = true;
+				pRootWin->childCommitCount++;
+				if ( auto *owner = window_focus( pRootWin ) )
+					commit.connectorKey = owner->ulVirtualFocusKey;
+				for ( auto &[key, focus] : g_VirtualConnectorFocuses )
+				{
+					const auto layer = focus.LayerFor( pRootWin );
+					focus.baseRepaint |= layer == WindowLayer::Base;
+					focus.overlayRepaint |= focus.RepaintsOverlay( layer );
+				}
+				if ( !entry.presentation_feedbacks.empty() )
+					commit.sequence = ++pRootWin->presentation_sequence;
+			}
 
 			commit.presentation_feedbacks = std::move( entry.presentation_feedbacks );
 			commit.pReleasePoint = std::move( entry.pReleasePoint );
@@ -9644,11 +9629,6 @@ static void check_new_non_toplevel_res()
 
 		wlserver_unlock();
 	}
-
-	if ( imports.empty() )
-		return;
-
-	hasRepaint = true;
 
 	// paint_surface_layer only looks textures up by buffer, so a commit whose
 	// texture has not been imported yet would not be drawn at all.
@@ -10440,7 +10420,7 @@ static bool g_bWasFSRActive = false;
 
 bool g_bAppWantsHDRCached = false;
 
-void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
+void steamcompmgr_check_xdg( bool anyVBlank )
 {
 	if (wlserver_xdg_dirty())
 	{
@@ -10476,10 +10456,10 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 	check_new_non_toplevel_res();
 	check_new_xdg_res();
 
-	handle_done_commits_xdg( vblank, vblank_idx );
+	handle_done_commits_xdg();
 
 	// When we have observed both a complete commit and a VBlank, we should request a new frame.
-	if (vblank)
+	if ( anyVBlank )
 	{
 		for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
 		{
@@ -10490,14 +10470,17 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 		handle_presented_xdg();
 
 		// The deferred entries own their buffer lock, so dropping them releases it.
-		for ( auto &commit : wlserver_non_toplevel_deferred_commits() )
+		std::erase_if( wlserver_non_toplevel_deferred_commits(), []( auto &commit )
 		{
+			auto it = commit.connectorKey ? g_VirtualConnectorFocuses.find( *commit.connectorKey ) : g_VirtualConnectorFocuses.end();
+			const auto &timing = it == g_VirtualConnectorFocuses.end() ? s_MainTiming : it->second.Timing();
+			if ( !timing.IsVBlank() )
+				return false;
 			if ( !commit.presentation_feedbacks.empty() )
-				send_guest_presentation( commit.presentation_feedbacks,
-					{ s_PredictedPresentTime }, get_time_in_nanos(),
-					g_SteamCompMgrAppRefreshCycle, commit.sequence );
-		}
-		wlserver_non_toplevel_deferred_commits().clear();
+				send_guest_presentation( commit.presentation_feedbacks, timing, { timing.predicted },
+					get_time_in_nanos(), timing.cycle, commit.sequence );
+			return true;
+		} );
 
 		wlserver_unlock();
 	}
@@ -10632,9 +10615,9 @@ void LaunchNestedChildren( char **ppPrimaryChildArgv )
 	}
 }
 
-static gamescope::CTimerFunction g_FPSLimitVRRTimer{ []
+static gamescope::CTimerFunction g_FramePacingTimer{ []
 {
-	g_FPSLimitVRRTimer.DisarmTimer();
+	g_FramePacingTimer.DisarmTimer();
 }};
 
 struct MangoappInstance_t
@@ -11126,7 +11109,7 @@ steamcompmgr_main(int argc, char **argv)
 	}
 
 	g_SteamCompMgrWaiter.AddWaitable( &GetVBlankTimer() );
-	g_SteamCompMgrWaiter.AddWaitable( &g_FPSLimitVRRTimer );
+	g_SteamCompMgrWaiter.AddWaitable( &g_FramePacingTimer );
 	g_SteamCompMgrWaiter.AddWaitable( &g_NestedPresentTimer );
 	GetVBlankTimer().ArmNextVBlank( true );
 	WatchMangoappConfig();
@@ -11231,18 +11214,6 @@ steamcompmgr_main(int argc, char **argv)
 		// Consider this to also be "is this vblank, the fastest refresh cycle after our last commit?"
 		// as a question.
 		const bool bIsVBlankFromTimer = vblank;
-
-		// We can always vblank if VRR.
-		const bool bVRR = GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->IsVRRActive();
-
-		// Timer vblanks are scheduled with the same lead as the ready check,
-		// so they always count as flip-ready.
-		bool bVRRCanFlip = bVRR;
-		if ( bVRRCanFlip && cv_adaptive_sync_uncapped && !bIsVBlankFromTimer )
-			bVRRCanFlip = GetVBlankTimer().IsVRRFlipReady();
-
-		if ( bVRR )
-			vblank = vblank || bVRRCanFlip;
 
 		bool flush_root = false;
 
@@ -11561,82 +11532,74 @@ steamcompmgr_main(int argc, char **argv)
 			currentOutputRingDepth = uOutputRingDepth;
 		}
 
-		if ( vblank )
+		const uint64_t now = get_time_in_nanos();
+		auto *clockConnector = GetBackend()->GetCurrentConnector();
+		const int overrideRate = g_nNestedRefresh;
+		const uint64_t lead = GetVBlankTimer().VRRWakeupOffset();
+		const int outputRate = g_nOutputRefresh;
+		const auto armed = GetVBlankTimer().GetArmedSchedule();
+		const auto *pass = bIsVBlankFromTimer ? &g_SteamCompMgrVBlankTime.schedule : nullptr;
+		s_MainTiming.StepTimer( now, GetVBlankTimer().GetLastVBlank(), overrideRate ? overrideRate : outputRate,
+			overrideRate && GetBackend()->SupportsIndependentRefresh(),
+			g_nSteamCompMgrTargetFPS, clockConnector && clockConnector->IsVRRActive(), cv_adaptive_sync_uncapped, lead, pass, armed );
+		// Fixed refresh uses whole intervals. Report changes to the effective
+		// limit, including when the first host sample switches us to VRR.
+		static int lastLimit = 0;
+		static bool lastVRR = false;
+		if ( g_nSteamCompMgrTargetFPS > 0 && ( lastLimit != g_nSteamCompMgrTargetFPS ||
+		     lastVRR != s_MainTiming.vrr || g_SteamCompMgrLimitedAppRefreshCycle != s_MainTiming.limitedCycle ) )
 		{
-			int nRealRefreshmHz = g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh;
-			g_SteamCompMgrAppRefreshCycle = gamescope::mHzToRefreshCycle( nRealRefreshmHz );
-			g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle;
-			if ( g_nSteamCompMgrTargetFPS )
+			xwm_log.infof( "%s %.3f Hz, requested %d FPS, effective limit %.3f FPS",
+				s_MainTiming.vrr ? "VRR" : "Fixed refresh", 1e9 / s_MainTiming.cycle,
+				g_nSteamCompMgrTargetFPS, 1e9 / s_MainTiming.limitedCycle );
+		}
+		lastLimit = g_nSteamCompMgrTargetFPS;
+		lastVRR = s_MainTiming.vrr;
+		g_SteamCompMgrLimitedAppRefreshCycle = s_MainTiming.limitedCycle;
+		vblank = s_MainTiming.IsVBlank();
+
+		bool anyVBlank = vblank;
+		if ( !gamescope::VirtualConnectorStrategyIsSingleOutput( eVirtualConnectorStrategy ) )
+		{
+			const auto &schedule = pass ? *pass : armed ? *armed : g_SteamCompMgrVBlankTime.schedule;
+			for ( auto &[key, focus] : g_VirtualConnectorFocuses )
 			{
-				int nRealRefreshHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
-				int nTargetFPS = g_nSteamCompMgrTargetFPS;
-				nTargetFPS = std::min<int>( nTargetFPS, nRealRefreshHz );
-
-				if ( bVRR )
-				{
-					g_SteamCompMgrLimitedAppRefreshCycle = gamescope::mHzToRefreshCycle( gamescope::ConvertHztomHz( nTargetFPS ) );
-				}
-				else
-				{
-					int nVblankDivisor = nRealRefreshHz / nTargetFPS;
-
-					g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle * nVblankDivisor;
-				}
+				// Per-window and per-app guest keys are nonzero. The permanent
+				// base connector can use the shared pass without adding a wake.
+				if ( !key )
+					continue;
+				auto *connector = focus.pVirtualConnector.get();
+				const auto host = connector ? connector->GetHostPresentationClock() : std::nullopt;
+				if ( !host )
+					continue;
+				if ( !focus.nestedTiming )
+					focus.nestedTiming.emplace();
+				const int rate = overrideRate ? overrideRate : host->refreshMilliHz ? host->refreshMilliHz : outputRate;
+				// The shared timer tunes its owner's draw lead. Its phase and last
+				// consumed pass can still belong to the connector it replaced.
+				const bool adaptive = connector->IsVRRActive();
+				const auto &shared = adaptive && armed ? *armed : schedule;
+				const uint64_t sharedLead = connector == clockConnector && shared.uRefreshRateMilliHz == uint32_t( rate )
+					? shared.ulTargetVBlank - shared.ulScheduledWakeupPoint : 0;
+				const auto wake = focus.nestedTiming->StepNested( now, host->lastVBlank, rate, overrideRate != 0,
+					g_nSteamCompMgrTargetFPS, adaptive, cv_adaptive_sync_uncapped, lead, sharedLead );
+				if ( !armed || wake != armed->ulScheduledWakeupPoint )
+					schedule_pacing_wake( wake );
+				anyVBlank |= focus.nestedTiming->IsVBlank();
 			}
 		}
 
-		uint64_t ulNow = get_time_in_nanos();
-		const gamescope::VBlankScheduleTime &schedule = g_SteamCompMgrVBlankTime.schedule;
-		s_PredictedTearingPresentTime = gamescope::PredictFixedPresentTime( ulNow,
-			schedule.ulTargetVBlank, g_SteamCompMgrAppRefreshCycle );
-		// A fence wake lands in the armed pass until it runs, then misses that vblank's flip.
-		const std::optional<gamescope::VBlankScheduleTime> armed = bIsVBlankFromTimer ? std::nullopt : GetVBlankTimer().GetArmedSchedule();
-		const gamescope::VBlankScheduleTime &latch = armed ? *armed : schedule;
-		s_PredictedPresentTime = gamescope::PredictFixedLatchPresentTime( ulNow, latch.ulTargetVBlank,
-			latch.ulScheduledWakeupPoint, g_SteamCompMgrAppRefreshCycle, bIsVBlankFromTimer || armed );
-		// The armed schedule can carry a new refresh before this loop's cycles catch up.
-		s_PredictedRefreshRateMilliHz = latch.uRefreshRateMilliHz;
-		s_PredictedRefreshGrid = bVRR ? 0 : latch.ulRefreshCycle ? latch.ulRefreshCycle : g_SteamCompMgrAppRefreshCycle;
-		if ( bVRR )
-			s_PredictedPresentTime = s_PredictedTearingPresentTime = gamescope::PredictPresentTime( ulNow,
-				GetVBlankTimer().VRRWakeupOffset(), GetVBlankTimer().GetLastVBlank(),
-				gamescope::mHzToRefreshCycle( GetVBlankTimer().GetRefresh() ) );
-
-		// Ask for a new surface every vblank
-		// When we observe a new commit being complete for a surface, we ask for a new frame.
-		// This ensures that FIFO works properly, since otherwise we might ask for a new frame
-		// application can commit a new frame that completes before we ever displayed
-		// the current pending commit.
-		static uint64_t vblank_idx = 0;
-		if ( vblank )
+		if ( anyVBlank )
 		{
-			// Count display vblanks, so a skipped or repeated pass cannot shift the limiter's phase.
-			static uint64_t s_ulLastPassVBlank = 0;
-			const uint64_t ulPassVBlank = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
-			s_ulPrevVBlankIdx = vblank_idx;
-			if ( ulPassVBlank > s_ulLastPassVBlank )
-				vblank_idx += ( ulPassVBlank - s_ulLastPassVBlank + g_SteamCompMgrAppRefreshCycle / 2 ) / g_SteamCompMgrAppRefreshCycle;
-			s_ulLastPassVBlank = ulPassVBlank;
-
-			{
-				uint64_t now = get_time_in_nanos();
-
+			if ( vblank )
 				steamcompmgr_update_vr_session_state();
+			gamescope_xwayland_server_t *server = nullptr;
+			for ( size_t i = 0; ( server = wlserver_get_xwayland_server( i ) ); i++ )
+				for ( auto *w = server->ctx->list; w; w = w->xwayland().next )
+					steamcompmgr_latch_frame_done( w, now );
 
-				gamescope_xwayland_server_t *server = NULL;
-				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
-				{
-					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
-					{
-						steamcompmgr_latch_frame_done( w, vblank_idx, now );
-					}
-				}
-
-				for ( const auto& xdg_win : g_steamcompmgr_xdg_wins )
-				{
-					steamcompmgr_latch_frame_done( xdg_win.get(), vblank_idx, now );
-				}
-			}
+			for ( const auto &w : g_steamcompmgr_xdg_wins )
+				steamcompmgr_latch_frame_done( w.get(), now );
 		}
 
 		{
@@ -11645,10 +11608,10 @@ steamcompmgr_main(int argc, char **argv)
 			{
 				// Import can add ready commits to the done list.
 				check_new_xwayland_res(server->ctx.get());
-				handle_done_commits_xwayland(server->ctx.get(), vblank, vblank_idx);
+				handle_done_commits_xwayland( server->ctx.get() );
 
 				// When we have observed both a complete commit and a VBlank, we should request a new frame.
-				if (vblank)
+				if ( anyVBlank )
 				{
 					for (steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next)
 					{
@@ -11658,19 +11621,19 @@ steamcompmgr_main(int argc, char **argv)
 			}
 		}
 
-		steamcompmgr_check_xdg(vblank, vblank_idx);
+		steamcompmgr_check_xdg( anyVBlank );
 
-		if ( s_oLowestFPSLimitScheduleVRR )
+		if ( s_oNextPacingWake )
 		{
-			// Only holds schedule wakes when the limiter was skipped, keep its earlier pending wake.
-			static uint64_t s_ulFPSLimitVRRArmedTime = 0;
-			const uint64_t ulWake = *s_oLowestFPSLimitScheduleVRR;
-			if ( vblank || s_ulFPSLimitVRRArmedTime <= get_time_in_nanos() || ulWake < s_ulFPSLimitVRRArmedTime )
+			// A fence can wake the loop before its pending pacing deadline.
+			static uint64_t s_ulArmedPacingWake = 0;
+			const uint64_t ulWake = *s_oNextPacingWake;
+			if ( vblank || s_ulArmedPacingWake <= get_time_in_nanos() || ulWake < s_ulArmedPacingWake )
 			{
-				g_FPSLimitVRRTimer.ArmTimer( ulWake );
-				s_ulFPSLimitVRRArmedTime = ulWake;
+				g_FramePacingTimer.ArmTimer( ulWake );
+				s_ulArmedPacingWake = ulWake;
 			}
-			s_oLowestFPSLimitScheduleVRR = std::nullopt;
+			s_oNextPacingWake = std::nullopt;
 		}
 
 		// Handle presentation-time stuff
@@ -11693,7 +11656,7 @@ steamcompmgr_main(int argc, char **argv)
 		// actually show a window if it wasn't visible, but we could! And that is the first
 		// opportunity it had. It's confusing but we need this for forward progress.
 
-		if ( vblank )
+		if ( anyVBlank )
 		{
 			wlserver_lock();
 			gamescope_xwayland_server_t *server = NULL;
@@ -11773,28 +11736,22 @@ steamcompmgr_main(int argc, char **argv)
 
 		// If we're in the middle of a fade, then keep us
 		// as needing a repaint.
-		if ( is_any_focus_fading_out() )
-			hasRepaint = true;
-
 		bool bPainted = false;
-		bool bTimedPainted = false, bTimedBasePainted = false;
-
-		static int nIgnoredOverlayRepaints = 0;
-		static uint64_t s_ulLastContentPaintTime = 0;
-
-		// Taken before the position is sampled, so a move during the paint asks for the next frame.
-		const bool bCursorRepaint = hasCursorRepaint.exchange( false );
-
-		if ( !hasRepaintNonBasePlane )
-			nIgnoredOverlayRepaints = 0;
-
-		if ( cv_adaptive_sync_ignore_overlay )
-			nIgnoredOverlayRepaints = 0;
-
-		const bool bForceRepaint = vblank && g_bForceRepaint.exchange( false );
+		const bool baseDamage = hasRepaint.exchange( false );
+		const bool overlayDamage = std::exchange( hasRepaintNonBasePlane, false );
+		const bool cursorDamage = hasCursorRepaint.exchange( false );
+		const bool forceRepaint = g_bForceRepaint.exchange( false );
 		for ( auto &iter : g_VirtualConnectorFocuses )
 		{
 			global_focus_t *pPaintFocus = &iter.second;
+			const auto &timing = pPaintFocus->Timing();
+			const bool fadingOut = is_fading_out( pPaintFocus );
+			pPaintFocus->baseRepaint |= baseDamage || fadingOut;
+			pPaintFocus->overlayRepaint |= overlayDamage;
+			pPaintFocus->cursorRepaint |= cursorDamage;
+			pPaintFocus->bPresentRetryPending |= forceRepaint;
+			if ( !pPaintFocus->overlayRepaint || cv_adaptive_sync_ignore_overlay )
+				pPaintFocus->ignoredOverlayRepaints = 0;
 			bool bRepeatFrame = false;
 
 			const UpscaleSettings_t upscaleSettings = GetUpscaleSettings(
@@ -11806,7 +11763,7 @@ steamcompmgr_main(int argc, char **argv)
 			pPaintFocus->eUpscaleScaler = upscaleSettings.eScaler;
 			pPaintFocus->nUpscaleSharpness = upscaleSettings.nSharpness;
 
-			if ( vblank )
+			if ( timing.IsVBlank() )
 			{
 				if ( pPaintFocus->cursor )
 					pPaintFocus->cursor->UpdatePosition();
@@ -11839,9 +11796,8 @@ steamcompmgr_main(int argc, char **argv)
 
 			// If we are running behind, allow tearing.
 
-			// A dropped frame belongs to this output even if another output consumed
-			// the global damage. Retry on vblank to avoid spinning on async wakeups.
-			const bool bForceSyncFlip = bForceRepaint || pPaintFocus->bPresentRetryPending || is_fading_out( pPaintFocus );
+			// Retry a failed present on its next output pass.
+			const bool bForceSyncFlip = pPaintFocus->bPresentRetryPending || fadingOut;
 
 			// If we are compositing, always force sync flips because we currently wait
 			// for composition to finish before submitting.
@@ -11861,17 +11817,17 @@ steamcompmgr_main(int argc, char **argv)
 
 			if ( bForceSyncFlip )
 				eFlipType = FlipType::Normal;
-			else if ( bVRR )
+			else if ( timing.vrr )
 				eFlipType = FlipType::VRR;
 			else if ( bTearing )
 			{
 				eFlipType = FlipType::Async;
 
-				if ( nIgnoredOverlayRepaints )
+				if ( pPaintFocus->ignoredOverlayRepaints )
 					eFlipType = FlipType::Normal;
 				if ( bHasOverlay ) // Don't tear if the Steam or perf overlay is up atm.
 					eFlipType = FlipType::Normal;
-				if ( GetVBlankTimer().WasCompositing() )
+				if ( pPaintConnector->WasCompositing() )
 					eFlipType = FlipType::Normal;
 			}
 			else
@@ -11879,99 +11835,96 @@ steamcompmgr_main(int argc, char **argv)
 
 			bool bShouldPaint = false;
 
-			//if ( GetBackend()->IsVisible() )
-			if ( true )
+			switch ( eFlipType )
 			{
-				switch ( eFlipType )
+				case FlipType::Normal:
 				{
-					case FlipType::Normal:
+					bShouldPaint = timing.IsVBlank() && ( pPaintFocus->baseRepaint || pPaintFocus->overlayRepaint || pPaintFocus->cursorRepaint || bForceSyncFlip );
+					break;
+				}
+
+				case FlipType::Async:
+				{
+					bShouldPaint = pPaintFocus->baseRepaint || pPaintFocus->cursorRepaint;
+
+					if ( timing.IsVBlank() && !bShouldPaint && pPaintFocus->overlayRepaint )
+						pPaintFocus->ignoredOverlayRepaints++;
+
+					break;
+				}
+
+				case FlipType::VRR:
+				{
+					bShouldPaint = pPaintFocus->baseRepaint && timing.canFlip;
+
+					// Content at or above adaptive_sync_cursor_min_fps carries the cursor with its own frames.
+					if ( !bShouldPaint && pPaintFocus->cursorRepaint && timing.canFlip )
 					{
-						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || bCursorRepaint || bForceSyncFlip );
-						break;
-					}
-
-					case FlipType::Async:
-					{
-						bShouldPaint = hasRepaint || bCursorRepaint;
-
-						if ( vblank && !bShouldPaint && hasRepaintNonBasePlane )
-							nIgnoredOverlayRepaints++;
-
-						break;
-					}
-
-					case FlipType::VRR:
-					{
-						bShouldPaint = hasRepaint && bVRRCanFlip;
-
-						// Content at or above adaptive_sync_cursor_min_fps carries the cursor with its own frames.
-						if ( !bShouldPaint && bCursorRepaint && bVRRCanFlip )
-						{
-							const int nCursorMinFPS = cv_adaptive_sync_cursor_min_fps;
-							if ( nCursorMinFPS <= 0 ||
-							     get_time_in_nanos() - s_ulLastContentPaintTime >= 1'000'000'000ul / uint64_t( nCursorMinFPS ) )
-							{
-								bShouldPaint = true;
-							}
-						}
-
-						// Hold the Steam UI at the refresh rate so an idle panel can't stretch toward its minimum and flicker.
-						if ( !bShouldPaint && bIsVBlankFromTimer && g_bSteamIsActiveWindow &&
-						     cv_adaptive_sync_idle_hold )
+						const int nCursorMinFPS = cv_adaptive_sync_cursor_min_fps;
+						if ( nCursorMinFPS <= 0 ||
+						     get_time_in_nanos() - pPaintFocus->lastContentPaint >= 1'000'000'000ul / uint64_t( nCursorMinFPS ) )
 						{
 							bShouldPaint = true;
-							bRepeatFrame = !bCursorRepaint && !hasRepaintNonBasePlane;
 						}
+					}
 
-						if ( bIsVBlankFromTimer )
+					// Hold the Steam UI at the refresh rate so an idle panel can't stretch toward its minimum and flicker.
+					if ( !bShouldPaint && timing.timer && window_is_steam( pPaintFocus->focusWindow ) &&
+					     cv_adaptive_sync_idle_hold )
+					{
+						bShouldPaint = true;
+						bRepeatFrame = !pPaintFocus->cursorRepaint && !pPaintFocus->overlayRepaint;
+					}
+
+					if ( timing.timer )
+					{
+						if ( pPaintFocus->overlayRepaint )
 						{
-							if ( hasRepaintNonBasePlane )
+							if ( pPaintFocus->ignoredOverlayRepaints >= cv_adaptive_sync_overlay_cycles )
 							{
-								if ( nIgnoredOverlayRepaints >= cv_adaptive_sync_overlay_cycles )
-								{
-									// If we hit vblank and we previously punted on drawing an overlay
-									// we should go ahead and draw now.
-									bShouldPaint = true;
-								}
-								else if ( !bShouldPaint )
-								{
-									// If we hit vblank (ie. fastest refresh cycle since last commit),
-									// and we aren't painting and we have a pending overlay, then:
-									// defer it until the next game update or next true vblank.
-									if ( !cv_adaptive_sync_ignore_overlay )
-										nIgnoredOverlayRepaints++;
-								}
+								// If we hit vblank and we previously punted on drawing an overlay
+								// we should go ahead and draw now.
+								bShouldPaint = true;
+							}
+							else if ( !bShouldPaint )
+							{
+								// If we hit vblank (ie. fastest refresh cycle since last commit),
+								// and we aren't painting and we have a pending overlay, then:
+								// defer it until the next game update or next true vblank.
+								if ( !cv_adaptive_sync_ignore_overlay )
+									pPaintFocus->ignoredOverlayRepaints++;
 							}
 						}
-
-						break;
 					}
+
+					break;
 				}
 			}
-			else
-			{
-				bShouldPaint = false;
-			}
 
-			if ( bShouldPaint && pPaintConnector && pPaintConnector->IsVRRActive() &&
-			     ( eFlipType == FlipType::VRR || GetBackend()->UsesVirtualConnectors() ) &&
+			if ( bShouldPaint && timing.vrr && pPaintConnector &&
+			     ( eFlipType == FlipType::VRR || pPaintConnector->GetHostPresentationClock() ) &&
 			     pPaintConnector->IsVRRPresentPending( get_time_in_nanos() ) )
-			{
-				// Another output can consume global damage before this one is ready.
-				pPaintFocus->bPresentRetryPending = true;
 				continue;
-			}
 
 			const bool timedBase = std::exchange( pPaintFocus->bNestedTimedBase, false );
 			const bool timedOverlay = std::exchange( pPaintFocus->bNestedTimedOverlay, false );
 			const bool timedRepaint = timedBase || timedOverlay;
 			if ( bShouldPaint || timedRepaint )
 			{
-				const bool bFinished = paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, timedRepaint ? eventWake : 0 );
+				const uint64_t paintWake = gamescope::PaintWakeOverride( pPaintFocus->nestedTiming, pass, timedRepaint, eventWake );
+				const bool bFinished = paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, paintWake );
 				pPaintFocus->bPresentRetryPending = !bFinished;
-				bPainted |= bShouldPaint && bFinished;
-				bTimedPainted |= timedRepaint && bFinished;
-				bTimedBasePainted |= timedBase && bFinished;
+				if ( bFinished )
+				{
+					bPainted = true;
+					if ( ( bShouldPaint && pPaintFocus->baseRepaint ) || timedBase )
+						pPaintFocus->lastContentPaint = get_time_in_nanos();
+					if ( bShouldPaint )
+					{
+						pPaintFocus->baseRepaint = pPaintFocus->overlayRepaint = pPaintFocus->cursorRepaint = false;
+						pPaintFocus->ignoredOverlayRepaints = 0;
+					}
+				}
 			}
 		}
 
@@ -11984,29 +11937,14 @@ steamcompmgr_main(int argc, char **argv)
 			bPainted = true;
 		}
 
-		if ( bPainted || bTimedPainted )
+		if ( bPainted )
 		{
 			GetBackend()->OnEndFrame();
-
-			if ( ( bPainted && hasRepaint ) || bTimedBasePainted )
-				s_ulLastContentPaintTime = get_time_in_nanos();
-
-			// A single output's timed paint leaves global damage for the regular pass.
-			if ( bPainted )
-			{
-				hasRepaint = false;
-				hasRepaintNonBasePlane = false;
-				nIgnoredOverlayRepaints = 0;
-			}
 
 			{
 				gamescope::CScriptScopedLock script;
 				script.Manager().CallHook( "OnPostPaint" );
 			}
-		}
-		if ( !bPainted && bCursorRepaint )
-		{
-			hasCursorRepaint = true;
 		}
 
 		publish_mangoapp_snapshot();
@@ -12032,9 +11970,14 @@ steamcompmgr_main(int argc, char **argv)
 			g_VirtualConnectorFocuses, pCaptureFocus, ulCaptureAppId != 0, gamescope::cv_backend_virtual_connector_strategy.Get() );
 		pipewire_set_capture_crop_size( oCaptureRegion ? oCaptureRegion->uWidth : 0, oCaptureRegion ? oCaptureRegion->uHeight : 0 );
 
-		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
-		if ( vblank && pipewire_is_streaming() )
-			pipewire_capture_if_due( GetVBlankTimer().GetRefresh(), [&] { return paint_pipewire( ulCaptureAppId, pCaptureFocus, oCaptureRegion ); } );
+		if ( pipewire_is_streaming() )
+		{
+			// An app-targeted capture builds its own focus, but uses the clock of the output showing the app.
+			auto *captureOutput = ulCaptureAppId && pCaptureFocus ? window_focus( pCaptureFocus->focusWindow ) : pCaptureFocus;
+			const auto &timing = captureOutput ? captureOutput->Timing() : s_MainTiming;
+			if ( timing.IsVBlank() )
+				pipewire_capture_if_due( timing.cycle, timing.timer, [&] { return paint_pipewire( ulCaptureAppId, pCaptureFocus, oCaptureRegion ); } );
+		}
 #endif
 
 		update_vrr_atoms(root_ctx, false, &flush_root);
