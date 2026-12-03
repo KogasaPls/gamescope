@@ -1126,6 +1126,12 @@ struct global_focus_t : public focus_t
 };
 
 std::unordered_map<gamescope::VirtualConnectorKey_t, global_focus_t> g_VirtualConnectorFocuses;
+static gamescope::IBackendConnector *window_connector( steamcompmgr_win_t *w )
+{
+	auto iter = g_VirtualConnectorFocuses.find( w->GetVirtualConnectorKey( gamescope::cv_backend_virtual_connector_strategy ) );
+	return iter != g_VirtualConnectorFocuses.end() ? iter->second.GetConnector() : nullptr;
+}
+
 global_focus_t *GetCurrentFocus()
 {
 	auto *pConnector = GetBackend()->GetCurrentConnector();
@@ -7526,8 +7532,13 @@ static std::optional<uint64_t> s_oLowestFPSLimitScheduleVRR;
 
 static bool steamcompmgr_vrr_holds_fifo_latch( steamcompmgr_win_t *w, uint64_t now )
 {
-	if ( !GetBackend()->GetCurrentConnector() || !GetBackend()->GetCurrentConnector()->IsVRRActive() )
+	auto *connector = window_connector( w );
+	if ( !connector || !connector->IsVRRActive() )
 		return false;
+
+	// Holding just the paint lets a second FIFO latch replace the first inside Gamescope.
+	if ( GetBackend()->UsesVirtualConnectors() && connector->IsVRRPresentPending( now ) )
+		return true;
 
 	const auto oWake = gamescope::VRRFifoLatchWait( now, w->last_fifo_latch_time, g_SteamCompMgrAppRefreshCycle, k_ulVRRScheduleFudge );
 	if ( !oWake )
@@ -8661,12 +8672,6 @@ static uint64_t s_PredictedTearingPresentTime = 0;
 // Vblank spacing of those predictions, zero under VRR.
 static uint64_t s_PredictedRefreshGrid = 0;
 static uint32_t s_PredictedRefreshRateMilliHz = 0;
-
-static gamescope::IBackendConnector *window_connector( steamcompmgr_win_t *w )
-{
-	auto iter = g_VirtualConnectorFocuses.find( w->GetVirtualConnectorKey( gamescope::cv_backend_virtual_connector_strategy ) );
-	return iter != g_VirtualConnectorFocuses.end() ? iter->second.GetConnector() : nullptr;
-}
 
 static uint64_t predicted_present_time( steamcompmgr_win_t *w, const commit_t &commit )
 {
@@ -11895,11 +11900,6 @@ steamcompmgr_main(int argc, char **argv)
 							}
 						}
 
-						// If we have a pending page flip and doing VRR, lets not do another...
-						if ( GetBackend()->GetCurrentConnector() &&
-							 GetBackend()->GetCurrentConnector()->PresentationFeedback().CurrentPresentsInFlight() != 0 )
-							bShouldPaint = false;
-
 						break;
 					}
 				}
@@ -11907,6 +11907,15 @@ steamcompmgr_main(int argc, char **argv)
 			else
 			{
 				bShouldPaint = false;
+			}
+
+			if ( bShouldPaint && pPaintConnector && pPaintConnector->IsVRRActive() &&
+			     ( eFlipType == FlipType::VRR || GetBackend()->UsesVirtualConnectors() ) &&
+			     pPaintConnector->IsVRRPresentPending( get_time_in_nanos() ) )
+			{
+				// Another output can consume global damage before this one is ready.
+				pPaintFocus->bPresentRetryPending = true;
+				continue;
 			}
 
 			const bool timedBase = std::exchange( pPaintFocus->bNestedTimedBase, false );
