@@ -85,7 +85,7 @@ bool pipewire_is_streaming();
 uint64_t pipewire_focus_appid();
 void pipewire_invalidate_capture();
 uint64_t pipewire_capture_generation();
-bool pipewire_capture_frame_due(int nRefreshmHz);
+bool pipewire_capture_frame_due(uint64_t refreshPeriod);
 void pipewire_destroy_buffer(struct pipewire_buffer *buffer);
 void push_pipewire_buffer(struct pipewire_buffer *buffer, uint64_t sequence);
 void nudge_pipewire(void);
