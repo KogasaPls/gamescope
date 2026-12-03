@@ -912,14 +912,13 @@ bool pipewire_is_streaming()
 	return state->streaming;
 }
 
-void pipewire_capture_if_due(int nRefreshmHz, const std::function<bool()> &capture)
+void pipewire_capture_if_due(uint64_t refreshPeriod, const std::function<bool()> &capture)
 {
 	if (in_buffer.load())
 		return;
 
 	const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::steady_clock::now().time_since_epoch()).count();
-	const uint64_t refreshPeriod = nRefreshmHz > 0 ? 1'000'000'000'000ull / nRefreshmHz : 0;
 	pipewire_state.capture_pacer.CaptureIfDue(now, pipewire_state.capture_interval_nanos.load(), refreshPeriod, capture);
 }
 
