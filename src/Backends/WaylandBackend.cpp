@@ -356,6 +356,7 @@ namespace gamescope
 
         NestedPlaneGeometry GetContentGeometry() const;
         bool IsOnOutput() const { return !m_pOutputs.empty(); }
+        void ForgetOutput( wl_output *pOutput ) { std::erase( m_pOutputs, pOutput ); }
         bool UsesExplicitSync() const { return m_pSyncSurface && m_bHasAttachedBuffer; }
         wl_surface *GetSurface() const { return m_pSurface; }
         libdecor_frame *GetFrame() const { return m_pFrame; }
@@ -544,7 +545,9 @@ namespace gamescope
 
     struct WaylandOutputInfo
     {
-        int32_t nRefresh = 60;
+        uint32_t uGlobalName = 0;
+        int32_t nRefresh = 0;
+        int32_t nPendingRefresh = 0;
         int32_t nScale = 1;
     };
 
@@ -557,6 +560,8 @@ namespace gamescope
 
         bool UpdateEdid();
         bool Init();
+        void UpdateOutputRefresh( wl_output *pChangedOutput = nullptr );
+        void ForgetOutput( wl_output *pOutput );
         void SetFullscreen( bool bFullscreen ); // Thread safe, can be called from the input thread.
         void UpdateFullscreenState();
         bool IsFullscreen() const { return !!( m_Planes[0].GetWindowState() & LIBDECOR_WINDOW_STATE_FULLSCREEN ); }
@@ -583,7 +588,9 @@ namespace gamescope
         /////////////////////
 
         virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) override;
+        bool WasCompositing() const override { return m_bWasCompositing; }
         bool IsVRRPresentPending( uint64_t now ) override;
+        std::optional<HostPresentationClock> GetHostPresentationClock() const override { return m_HostClock; }
 
         virtual std::optional<app_viewport::Rect> GetCaptureRegion() const override
         {
@@ -654,14 +661,17 @@ namespace gamescope
         // One backing plane plus every layer steamcompmgr can hand us.
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
         bool m_bVisible = true;
+        bool m_bWasCompositing = false;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
 
         // Before first feedback the interval is unknown. A reported zero selects
         // the existing VRR path. The vblank scheduler can read this concurrently.
         std::atomic<int64_t> m_nHostRefreshCycle{ -1 };
 
-        void UpdateVRRRefreshRate();
+        void SetHostRefresh( int32_t rate );
+        HostPresentationClock m_HostClock;
         uint32_t m_uContentPlane = 0;
+        wl_output *m_pSyncOutput = nullptr;
         uint64_t m_ulFeedbackDeadline = 0;
 
         void RequestPresentationFeedback( uint32_t uContentPlane );
@@ -677,9 +687,11 @@ namespace gamescope
             bool composite;
             bool explicitSync;
             FrameInfo_t::GuestFrameTiming guest{};
+            uint32_t contentPlane;
+            wl_output *syncOutput = nullptr;
         };
         std::vector<Feedback> m_PendingFeedbacks;
-        void FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
+        std::optional<Feedback> FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
             uint64_t presented = 0, uint64_t sequence = 0, uint32_t refresh = 0, uint32_t flags = 0 );
 
         void UpdateViewport( const FrameInfo_t *pFrameInfo );
@@ -1137,9 +1149,10 @@ namespace gamescope
         wl_region *GetFullRegion() const { return m_pFullRegion; }
         CWaylandFb *GetBlackFb() const { return m_BlackFb.get(); }
 
-        void OnConnectorCreated()
+        void OnConnectorCreated( CWaylandConnector *pConnector )
         {
-            m_uConnectorCount++;
+            m_Connectors.push_back( pConnector );
+            m_uConnectorCount = m_Connectors.size();
         }
 
         // The caller holds LockInputDispatch().
@@ -1149,7 +1162,8 @@ namespace gamescope
 
             CWaylandConnector *pExpected = pConnector;
             m_pFocusConnector.compare_exchange_strong( pExpected, nullptr );
-            m_uConnectorCount--;
+            std::erase( m_Connectors, pConnector );
+            m_uConnectorCount = m_Connectors.size();
 
             if ( pSurface )
             {
@@ -1174,6 +1188,7 @@ namespace gamescope
     private:
 
         void Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion );
+        void Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName );
         static const wl_registry_listener s_RegistryListener;
 
         void Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo );
@@ -1224,6 +1239,8 @@ namespace gamescope
         CWaylandInputThread m_InputThread;
 
         wl_display *m_pDisplay = nullptr;
+        wl_registry *m_pRegistry = nullptr;
+        bool m_bRegistryInitialized = false;
         wl_shm *m_pShm = nullptr;
         wl_compositor *m_pCompositor = nullptr;
         wp_single_pixel_buffer_manager_v1 *m_pSinglePixelBufferManager = nullptr;
@@ -1265,6 +1282,7 @@ namespace gamescope
 
         // TODO: Restructure and remove the need for this.
         std::atomic<CWaylandConnector *> m_pFocusConnector;
+        std::vector<CWaylandConnector *> m_Connectors;
         std::atomic<uint32_t> m_uConnectorCount = { 0 };
 
         wl_data_device_manager *m_pDataDeviceManager = nullptr;
@@ -1320,7 +1338,7 @@ namespace gamescope
     const wl_registry_listener CWaylandBackend::s_RegistryListener =
     {
         .global        = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Registry_Global ),
-        .global_remove = WAYLAND_NULL(),
+        .global_remove = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Registry_GlobalRemove ),
     };
     const wl_output_listener CWaylandBackend::s_OutputListener =
     {
@@ -1467,7 +1485,7 @@ namespace gamescope
     {
         m_HDRInfo.bAlwaysPatchEdid = true;
         m_HDRInfo.bContentDrivenHDR = true;
-        m_pBackend->OnConnectorCreated();
+        m_pBackend->OnConnectorCreated( this );
     }
 
     CWaylandConnector::~CWaylandConnector()
@@ -1764,11 +1782,14 @@ namespace gamescope
 
         wl_display_flush( m_pBackend->GetDisplay() );
 
-        GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
-        // A fixed target timer can paint between vblanks. Its wait was not render work.
-        const uint64_t wake = pFrameInfo->ulTimedPaintWake;
-        const uint64_t elapsed = get_time_in_nanos() - ( wake ? wake : g_SteamCompMgrVBlankTime.ulWakeupTime );
-        GetVBlankTimer().UpdateLastDrawTime( elapsed, wake ? std::optional{ elapsed } : std::nullopt );
+        m_bWasCompositing = bNeedsFullComposite;
+        if ( this == m_pBackend->GetCurrentConnector() )
+        {
+            GetVBlankTimer().UpdateWasCompositing( bNeedsFullComposite );
+            const uint64_t wake = pFrameInfo->ulPaintWake;
+            const uint64_t elapsed = get_time_in_nanos() - ( wake ? wake : g_SteamCompMgrVBlankTime.ulWakeupTime );
+            GetVBlankTimer().UpdateLastDrawTime( elapsed, wake ? std::optional{ elapsed } : std::nullopt );
+        }
 
         m_pBackend->PollState();
 
@@ -1782,10 +1803,12 @@ namespace gamescope
 
     void CWaylandConnector::RequestPresentationFeedback( uint32_t uContentPlane )
     {
+        if ( m_uContentPlane != uContentPlane )
+            m_pSyncOutput = nullptr;
         m_uContentPlane = uContentPlane;
         struct wp_presentation_feedback *pFeedback = wp_presentation_feedback( m_pBackend->GetPresentation(), m_Planes[m_uContentPlane].GetSurface() );
         wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, this );
-        m_PendingFeedbacks.push_back( { pFeedback, 0, false, m_Planes[uContentPlane].UsesExplicitSync() } );
+        m_PendingFeedbacks.push_back( { .proxy = pFeedback, .explicitSync = m_Planes[uContentPlane].UsesExplicitSync(), .contentPlane = uContentPlane } );
         ++m_PresentFeedback.m_uQueuedPresents;
         // An occluded surface may receive neither a leave nor feedback until replaced.
         // Allow a replacement after 100 ms even if the host still lists an output.
@@ -2550,44 +2573,71 @@ namespace gamescope
         Present( std::move( oState ), pWaylandFb, pWaylandFb ? pLayer : nullptr );
     }
 
-    void CWaylandConnector::UpdateVRRRefreshRate()
+    void CWaylandConnector::UpdateOutputRefresh( wl_output *pChangedOutput )
     {
-        if ( !HostCompositorIsCurrentlyVRR() )
+        const int64_t cycle = m_nHostRefreshCycle.load();
+        if ( cycle < 0 )
             return;
 
-        const std::vector<wl_output *> &pOutputs = m_Planes[m_uContentPlane].GetOutputs().empty() ? m_Planes[0].GetOutputs() : m_Planes[m_uContentPlane].GetOutputs();
-        if ( pOutputs.empty() )
+        const auto &outputs = m_Planes[m_uContentPlane].GetOutputs();
+        const int32_t rate = NestedContentRefresh( outputs, m_pSyncOutput, pChangedOutput, [&]( wl_output *pOutput ) {
+            const WaylandOutputInfo *info = m_pBackend->GetOutputInfo( pOutput );
+            return info ? info->nRefresh : 0;
+        } );
+        const int64_t newCycle = NestedHostCycleForMode( cycle, m_HostClock.refreshMilliHz, rate );
+        if ( newCycle != cycle )
+            m_nHostRefreshCycle = newCycle;
+        SetHostRefresh( rate );
+    }
+
+    void CWaylandConnector::SetHostRefresh( int32_t rate )
+    {
+        if ( rate <= 0 )
             return;
 
-        int32_t nLargestRefreshRateMhz = 0;
-        for ( wl_output *pOutput : pOutputs )
+        m_HostClock.refreshMilliHz = rate;
+        if ( this == m_pBackend->GetCurrentConnector() && rate != g_nOutputRefresh )
         {
-            WaylandOutputInfo *pOutputInfo = m_pBackend->GetOutputInfo( pOutput );
-            if ( !pOutputInfo )
-                continue;
-
-            nLargestRefreshRateMhz = std::max( nLargestRefreshRateMhz, pOutputInfo->nRefresh );
+            xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) rate ) );
+            g_nOutputRefresh = rate;
         }
+    }
 
-        if ( nLargestRefreshRateMhz && nLargestRefreshRateMhz != g_nOutputRefresh )
-        {
-            // TODO(strategy): We should pick the largest refresh rate.
-            xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nLargestRefreshRateMhz ) );
-            g_nOutputRefresh = nLargestRefreshRateMhz;
-        }
+    void CWaylandConnector::ForgetOutput( wl_output *pOutput )
+    {
+        const auto &outputs = m_Planes[m_uContentPlane].GetOutputs();
+        const bool affectsRate = m_pSyncOutput == pOutput || ( !m_pSyncOutput && std::ranges::find( outputs, pOutput ) != outputs.end() );
+        for ( auto &plane : m_Planes )
+            plane.ForgetOutput( pOutput );
+        if ( m_pSyncOutput == pOutput )
+            m_pSyncOutput = nullptr;
+        for ( auto &frame : m_PendingFeedbacks )
+            if ( frame.syncOutput == pOutput )
+                frame.syncOutput = nullptr;
+        if ( affectsRate )
+            UpdateOutputRefresh();
     }
 
     void CWaylandPlane::Wayland_Surface_Enter( wl_surface *pSurface, wl_output *pOutput )
     {
+        // The host also sends events for wl_output instances bound by libdecor.
+        if ( !m_pBackend->GetOutputInfo( pOutput ) )
+            return;
         m_pOutputs.emplace_back( pOutput );
 
-        m_pConnector->UpdateVRRRefreshRate();
+        if ( this == &m_pConnector->m_Planes[m_pConnector->m_uContentPlane] )
+            m_pConnector->UpdateOutputRefresh( pOutput );
     }
     void CWaylandPlane::Wayland_Surface_Leave( wl_surface *pSurface, wl_output *pOutput )
     {
-        std::erase( m_pOutputs, pOutput );
+        ForgetOutput( pOutput );
 
-        m_pConnector->UpdateVRRRefreshRate();
+        if ( this == &m_pConnector->m_Planes[m_pConnector->m_uContentPlane] &&
+             ( !m_pConnector->m_pSyncOutput || m_pConnector->m_pSyncOutput == pOutput ) )
+        {
+            m_pConnector->m_pSyncOutput = nullptr;
+            m_pConnector->UpdateOutputRefresh();
+        }
     }
 
     void CWaylandPlane::LibDecor_Frame_Configure( libdecor_frame *pFrame, libdecor_configuration *pConfiguration )
@@ -2643,32 +2693,38 @@ namespace gamescope
 
     void CWaylandConnector::Wayland_PresentationFeedback_SyncOutput( struct wp_presentation_feedback *pFeedback, wl_output *pOutput )
     {
+        if ( !m_pBackend->GetOutputInfo( pOutput ) )
+            return;
+        const auto it = std::ranges::find( m_PendingFeedbacks, pFeedback, &Feedback::proxy );
+        if ( it != m_PendingFeedbacks.end() )
+            it->syncOutput = pOutput;
     }
     void CWaylandConnector::Wayland_PresentationFeedback_Presented( struct wp_presentation_feedback *pFeedback, uint32_t uTVSecHi, uint32_t uTVSecLo, uint32_t uTVNSec, uint32_t uRefreshCycle, uint32_t uSeqHi, uint32_t uSeqLo, uint32_t uFlags )
     {
         uint64_t ulTime = ( ( ( uint64_t( uTVSecHi ) << 32ul ) | uTVSecLo ) * 1'000'000'000lu ) +
                           ( uint64_t( uTVNSec ) );
 
+        const auto frame = FinishFeedback( pFeedback, "presented", ulTime, ( uint64_t( uSeqHi ) << 32 ) | uSeqLo, uRefreshCycle, uFlags );
+        nudge_steamcompmgr();
+        if ( !frame || frame->contentPlane != m_uContentPlane )
+            return;
+        m_pSyncOutput = frame->syncOutput;
+
+        // If the current connector closed, the next live presenter owns the shared timer.
+        if ( !m_pBackend->GetCurrentConnector() )
+        {
+            CWaylandConnector *noOwner = nullptr;
+            m_pBackend->m_pFocusConnector.compare_exchange_strong( noOwner, this );
+        }
         m_nHostRefreshCycle = uRefreshCycle;
         if ( uRefreshCycle )
-        {
-            int32_t nRefresh = RefreshCycleTomHz( uRefreshCycle );
-            if ( nRefresh && nRefresh != g_nOutputRefresh )
-            {
-                xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nRefresh ) );
-                g_nOutputRefresh = nRefresh;
-            }
-        }
+            SetHostRefresh( RefreshCycleTomHz( uRefreshCycle ) );
         else
-        {
-            UpdateVRRRefreshRate();
-        }
+            UpdateOutputRefresh();
 
-        GetVBlankTimer().MarkVBlank( MonotonicFeedbackTime( m_pBackend->m_nPresentationClock, ulTime, get_time_in_nanos() ), true );
-        FinishFeedback( pFeedback, "presented", ulTime, ( uint64_t( uSeqHi ) << 32 ) | uSeqLo, uRefreshCycle, uFlags );
-
-        // Nudge so that steamcompmgr releases commits.
-        nudge_steamcompmgr();
+        m_HostClock.lastVBlank = MonotonicFeedbackTime( m_pBackend->m_nPresentationClock, ulTime, get_time_in_nanos() );
+        if ( this == m_pBackend->GetCurrentConnector() )
+            GetVBlankTimer().MarkVBlank( m_HostClock.lastVBlank, true );
     }
     void CWaylandConnector::Wayland_PresentationFeedback_Discarded( struct wp_presentation_feedback *pFeedback )
     {
@@ -2678,12 +2734,14 @@ namespace gamescope
         nudge_steamcompmgr();
     }
 
-    void CWaylandConnector::FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
+    std::optional<CWaylandConnector::Feedback> CWaylandConnector::FinishFeedback( struct wp_presentation_feedback *proxy, const char *result,
         uint64_t presented, uint64_t sequence, uint32_t refresh, uint32_t flags )
     {
         auto it = std::ranges::find( m_PendingFeedbacks, proxy, &Feedback::proxy );
+        std::optional<Feedback> frame;
         if ( it != m_PendingFeedbacks.end() )
         {
+            frame = *it;
             if ( it == m_PendingFeedbacks.end() - 1 )
                 m_ulFeedbackDeadline = 0;
             ++m_PresentFeedback.m_uCompletedPresents;
@@ -2694,6 +2752,7 @@ namespace gamescope
             m_PendingFeedbacks.erase( it );
         }
         wp_presentation_feedback_destroy( proxy );
+        return frame;
     }
 
     void CWaylandPlane::Wayland_FrogColorManagedSurface_PreferredMetadata(
@@ -2884,9 +2943,21 @@ namespace gamescope
     {
     }
 
+    static void ReleaseOutput( wl_output *pOutput )
+    {
+        if ( wl_output_get_version( pOutput ) >= WL_OUTPUT_RELEASE_SINCE_VERSION )
+            wl_output_release( pOutput );
+        else
+            wl_output_destroy( pOutput );
+    }
+
     CWaylandBackend::~CWaylandBackend()
     {
         m_ReleaseSlots.clear();
+        for ( const auto &[output, info] : m_pOutputs )
+            ReleaseOutput( output );
+        if ( m_pRegistry )
+            wl_registry_destroy( m_pRegistry );
         if ( m_pSyncManager )
             wp_linux_drm_syncobj_manager_v1_destroy( m_pSyncManager );
         m_Selection.Shutdown();
@@ -2922,14 +2993,13 @@ namespace gamescope
             return false;
         }
 
-        wl_registry *pRegistry;
-        if ( !( pRegistry = wl_display_get_registry( m_pDisplay ) ) )
+        if ( !( m_pRegistry = wl_display_get_registry( m_pDisplay ) ) )
         {
             xdg_log.errorf( "Couldn't create Wayland registry." );
             return false;
         }
 
-        wl_registry_add_listener( pRegistry, &s_RegistryListener, this );
+        wl_registry_add_listener( m_pRegistry, &s_RegistryListener, this );
         wl_display_roundtrip( m_pDisplay );
 
         if ( !m_pCompositor || !m_pSubcompositor || !m_pXdgWmBase || !m_pLinuxDmabuf || !m_pViewporter || !m_pPresentation || !m_pRelativePointerManager || !m_pPointerConstraints || !m_pShm )
@@ -2946,8 +3016,7 @@ namespace gamescope
         wl_display_roundtrip( m_pDisplay );
         m_pDefaultDmabufFeedback = nullptr;
 
-        wl_registry_destroy( pRegistry );
-        pRegistry = nullptr;
+        m_bRegistryInitialized = true;
 
         if ( m_pWPColorManager )
         {
@@ -3562,6 +3631,16 @@ namespace gamescope
 
     void CWaylandBackend::Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion )
     {
+        if ( !strcmp( pInterface, wl_output_interface.name ) )
+        {
+            auto *pOutput = static_cast<wl_output *>( wl_registry_bind( pRegistry, uName, &wl_output_interface, std::min( 4u, uVersion ) ) );
+            m_pOutputs.emplace( pOutput, WaylandOutputInfo{ .uGlobalName = uName } );
+            wl_output_add_listener( pOutput, &s_OutputListener, this );
+            return;
+        }
+        // Only monitor hotplug needs the registry after binding the startup globals.
+        if ( m_bRegistryInitialized )
+            return;
         m_Selection.BindGlobal( pRegistry, uName, pInterface, uVersion );
 
         if ( !strcmp( pInterface, wl_compositor_interface.name ) && uVersion >= 4u )
@@ -3630,12 +3709,6 @@ namespace gamescope
                 },
             };
             wp_presentation_add_listener( m_pPresentation, &listener, this );
-        }
-        else if ( !strcmp( pInterface, wl_output_interface.name ) )
-        {
-            wl_output *pOutput  = (wl_output *)wl_registry_bind( pRegistry, uName, &wl_output_interface, 4u );
-            wl_output_add_listener( pOutput , &s_OutputListener, this );
-            m_pOutputs.emplace( std::make_pair<struct wl_output *, WaylandOutputInfo>( std::move( pOutput ), WaylandOutputInfo{} ) );
         }
         else if ( !strcmp( pInterface, frog_color_management_factory_v1_interface.name ) )
         {
@@ -3730,15 +3803,38 @@ namespace gamescope
 
     // Output
 
+    void CWaylandBackend::Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName )
+    {
+        auto it = std::ranges::find_if( m_pOutputs, [uName]( const auto &entry ) { return entry.second.uGlobalName == uName; } );
+        if ( it == m_pOutputs.end() )
+            return;
+        wl_output *pOutput = it->first;
+        m_pOutputs.erase( it );
+        for ( CWaylandConnector *pConnector : m_Connectors )
+            pConnector->ForgetOutput( pOutput );
+        ReleaseOutput( pOutput );
+    }
+
     void CWaylandBackend::Wayland_Output_Geometry( wl_output *pOutput, int32_t nX, int32_t nY, int32_t nPhysicalWidth, int32_t nPhysicalHeight, int32_t nSubpixel, const char *pMake, const char *pModel, int32_t nTransform )
     {
     }
     void CWaylandBackend::Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh )
     {
-        m_pOutputs[ pOutput ].nRefresh = nRefresh;
+        if ( uFlags & WL_OUTPUT_MODE_CURRENT )
+        {
+            m_pOutputs[ pOutput ].nPendingRefresh = nRefresh;
+            if ( wl_output_get_version( pOutput ) < WL_OUTPUT_DONE_SINCE_VERSION )
+                Wayland_Output_Done( pOutput );
+        }
     }
     void CWaylandBackend::Wayland_Output_Done( wl_output *pOutput )
     {
+        auto &info = m_pOutputs[ pOutput ];
+        if ( info.nRefresh == info.nPendingRefresh )
+            return;
+        info.nRefresh = info.nPendingRefresh;
+        for ( CWaylandConnector *pConnector : m_Connectors )
+            pConnector->UpdateOutputRefresh( pOutput );
     }
     void CWaylandBackend::Wayland_Output_Scale( wl_output *pOutput, int32_t nFactor )
     {
