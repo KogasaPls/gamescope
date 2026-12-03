@@ -170,6 +170,12 @@ namespace gamescope
         std::atomic<uint64_t> m_uCompletedPresents = { 0u };
     };
 
+    struct HostPresentationClock
+    {
+        uint64_t lastVBlank = 0;
+        int32_t refreshMilliHz = 0;
+    };
+
     enum class ConnectorProperty
     {
         IsFileBrowser,
@@ -208,10 +214,13 @@ namespace gamescope
         virtual const char *GetModel() const = 0;
 
         virtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync ) = 0;
+        virtual bool WasCompositing() const;
         virtual VBlankScheduleTime FrameSync() = 0;
         virtual BackendPresentFeedback& PresentationFeedback() = 0;
         // A connector may stop waiting for an unsampled host surface to make progress.
         virtual bool IsVRRPresentPending( uint64_t now ) { return PresentationFeedback().CurrentPresentsInFlight() != 0; }
+        // Read on the compositor thread. lastVBlank is CLOCK_MONOTONIC, or zero until first presented.
+        virtual std::optional<HostPresentationClock> GetHostPresentationClock() const { return std::nullopt; }
 
         virtual uint64_t GetVirtualConnectorKey() const = 0;
 

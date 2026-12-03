@@ -138,7 +138,7 @@ TEST_CASE( "A nested timed paint can reach the refresh before the next armed pas
 
 	const auto timed = LatchPresentEstimate( armed, true, now, fired, grid );
 	CHECK( timed.time == fired );
-	CHECK( timed.GuestTime( true, armed, now ) == fired );
+	CHECK( timed.GuestTime( grid, armed, now ) == fired );
 	PresentTimingAnchor source;
 	source.Latch( 0, timed.time, grid );
 	CHECK( ResolvePresentTarget( grid, k_uPresentTimingRelative, source.time ) == armed );
@@ -148,9 +148,9 @@ TEST_CASE( "A nested timed paint can reach the refresh before the next armed pas
 	// An occluded window or an ordinary latch still uses the scheduled fixed pass.
 	const auto normal = LatchPresentEstimate( armed, false, now, fired, grid );
 	CHECK( normal.time == armed );
-	CHECK( normal.GuestTime( true, armed + grid, now ) == armed + grid );
+	CHECK( normal.GuestTime( grid, armed + grid, now ) == armed + grid );
 	// VRR has no fixed dispatch target. Its estimate must not predate the latch.
-	CHECK( normal.GuestTime( false, fired, armed + 1 ) == armed + 1 );
+	CHECK( normal.GuestTime( 0, fired, armed + 1 ) == armed + 1 );
 }
 
 TEST_CASE( "Interpolated presents use the previous source scanout", "[present_timing_schedule]" )

@@ -105,17 +105,17 @@ namespace gamescope
         uint64_t time = 0;
         bool nestedTimedPaint = false;
 
-        uint64_t GuestTime( bool fixed, uint64_t dispatchTarget, uint64_t latch ) const
+        uint64_t GuestTime( uint64_t grid, uint64_t dispatchTarget, uint64_t latch ) const
         {
-            return fixed && !nestedTimedPaint ? dispatchTarget : std::max( time, latch );
+            return grid && !nestedTimedPaint ? PredictFixedPresentTime( latch, dispatchTarget, grid ) : std::max( time, latch );
         }
     };
 
     inline PresentEstimate LatchPresentEstimate( uint64_t scheduled, bool nestedTimedPaint,
-        uint64_t now, uint64_t lastTarget, uint64_t grid )
+        uint64_t now, uint64_t immediate, uint64_t grid )
     {
         // A timed paint can submit after the normal wake but before that host refresh.
-        return { nestedTimedPaint ? PredictFixedPresentTime( now, lastTarget, grid ) : scheduled, nestedTimedPaint };
+        return { PredictFixedPresentTime( now, nestedTimedPaint ? immediate : scheduled, grid ), nestedTimedPaint };
     }
 
     // A latch outside the pass that flips for target must also beat its wakeup.
