@@ -3919,6 +3919,20 @@ namespace gamescope
 			drm_log.debugf( "CDRMBackend::Present Begin: %lu -> delta: %lu", ulNow, ulNow - s_ulLastTime );
 			s_ulLastTime = ulNow;
 
+			// VT switches and unsuccessful modesets can finish this call before a KMS
+			// commit. Keep the child feedback pending until a frame is submitted.
+			auto *feedback = pFrameInfo->presentation;
+			const uint32_t children = feedback ? std::exchange( feedback->sampled, 0u ) : 0u;
+			if ( feedback )
+				feedback->retry = children;
+			auto submit = [&]( const FrameInfo_t *frame )
+			{
+				const int result = Commit( frame );
+				if ( result == 0 && feedback )
+					*feedback = { .sampled = children };
+				return result;
+			};
+
 			bool bWantsPartialComposite = pFrameInfo->layers.count() >= 3 && !kDisablePartialComposition;
 
 			static bool s_bWasFirstFrame = true;
@@ -3999,7 +4013,7 @@ namespace gamescope
 				if ( pFrameInfo->layers.count() == 2 )
 					m_nLastSingleOverlayZPos = pFrameInfo->layers.get( 1 ).zpos;
 
-				return Commit( pFrameInfo );
+				return submit( pFrameInfo );
 			}
 
 			// Composition Path
@@ -4045,7 +4059,7 @@ namespace gamescope
 			// We were already stalling for the full composition before, so it's not an issue
 			// for latency, we just need to make sure we get 1 partial frame that isn't deferred
 			// in time so we don't lose layers.
-			bool bDefer = !bNeedsFullComposite && ( !m_bWasCompositing || m_bWasPartialCompositing );
+			bool bDefer = !children && !bNeedsFullComposite && ( !m_bWasCompositing || m_bWasPartialCompositing );
 
 			// If doing a partial composition then remove the baseplane
 			// from our frameinfo to composite.
@@ -4069,7 +4083,7 @@ namespace gamescope
 				g_uCompositeDebug |= CompositeDebugFlag::Markers_Partial;
 
 			// Only present composites advance the output ring, so the last one is still on screen.
-			const bool bReuseLastComposite = pFrameInfo->bRepeatFrame && bNeedsFullComposite &&
+			const bool bReuseLastComposite = !children && pFrameInfo->bRepeatFrame && bNeedsFullComposite &&
 				m_bWasCompositing && !m_bWasPartialCompositing && vulkan_get_last_output_image( false, false ) != nullptr;
 
 			if ( !bReuseLastComposite )
@@ -4209,7 +4223,7 @@ namespace gamescope
 				}
 			}
 
-			return Commit( &compositeFrameInfo );
+			return submit( &compositeFrameInfo );
 		}
 
 		virtual void DirtyState( bool bForce, bool bForceModeset ) override
