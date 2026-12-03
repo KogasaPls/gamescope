@@ -10,7 +10,7 @@ namespace gamescope
 	{
 		// Accessed only on the Wayland thread, including resource destruction.
 		wl_resource *resource = nullptr;
-		// Predicted scanout and refresh grid of the last latched source. steamcompmgr only.
+		// Compositor-owned, including its synchronous child timing commands.
 		PresentTimingAnchor source_anchor;
 		const bool timing_events = false;
 
