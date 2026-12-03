@@ -79,6 +79,21 @@ namespace gamescope
         //assert( !HasLiveReferences() );
     }
 
+    // A surface-tree paint already owns the Wayland lock when it takes a
+    // framebuffer reference. Other callers must serialize the same buffer access.
+    static void SetClientBufferHeld( wlr_buffer *pBuffer, bool bHeld )
+    {
+        const bool bTakeLock = !wlserver_is_lock_held();
+        if ( bTakeLock )
+            wlserver_lock();
+        if ( bHeld )
+            wlr_buffer_lock( pBuffer );
+        else
+            wlr_buffer_unlock( pBuffer );
+        if ( bTakeLock )
+            wlserver_unlock( !bHeld );
+    }
+
     uint32_t CBaseBackendFb::IncRef()
     {
         uint32_t uRefCount = m_uRefCount++;
@@ -88,9 +103,7 @@ namespace gamescope
 
             if ( m_pClientBuffer )
             {
-                wlserver_lock();
-                wlr_buffer_lock( m_pClientBuffer );
-                wlserver_unlock( false );
+                SetClientBufferHeld( m_pClientBuffer, true );
             }
         }
 
@@ -104,9 +117,7 @@ namespace gamescope
             m_pReleasePoint = nullptr;
             if ( m_pClientBuffer )
             {
-                wlserver_lock();
-                wlr_buffer_unlock( m_pClientBuffer );
-                wlserver_unlock();
+                SetClientBufferHeld( m_pClientBuffer, false );
             }
 
             // Potentially release now!
@@ -125,9 +136,7 @@ namespace gamescope
         m_pClientBuffer = pClientBuffer;
         if ( GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_lock( m_pClientBuffer );
-            wlserver_unlock( false );
+            SetClientBufferHeld( m_pClientBuffer, true );
         }
 
         m_pReleasePoint = nullptr;
@@ -142,9 +151,7 @@ namespace gamescope
 
         if ( m_pClientBuffer && GetRefCount() )
         {
-            wlserver_lock();
-            wlr_buffer_unlock( m_pClientBuffer );
-            wlserver_unlock();
+            SetClientBufferHeld( m_pClientBuffer, false );
             m_pClientBuffer = nullptr;
         }
     }
