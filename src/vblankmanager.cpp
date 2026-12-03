@@ -124,12 +124,6 @@ namespace gamescope
 		return ulDrawTime + ulRedZone;
 	}
 
-	bool CVBlankTimer::IsVRRFlipReady() const
-	{
-		const uint64_t ulIntervalNSecs = mHzToRefreshCycle( GetRefresh() );
-		return get_time_in_nanos() + VRRWakeupOffset() >= GetLastVBlank() + ulIntervalNSecs;
-	}
-
 	VBlankScheduleTime CVBlankTimer::CalcNextWakeupTime( bool bPreemptive )
 	{
 		std::unique_lock lock( m_ScheduleMutex );
