@@ -21,7 +21,7 @@ struct NestedPlaneGeometry
 // Geometry still applies before the first enter and on hosts that keep sending
 // enters for occluded surfaces. Plane zero is also the black-only fallback.
 template<typename Plane, std::size_t N>
-uint32_t NestedContentPlane( const Plane (&planes)[N] )
+uint32_t NestedContentPlane( const Plane (&planes)[N], uint32_t *exposed = nullptr )
 {
 	LayerCoverage covered;
 	std::pair<bool, uint64_t> best{};
@@ -33,6 +33,8 @@ uint32_t NestedContentPlane( const Plane (&planes)[N] )
 			continue;
 
 		const uint64_t area = covered.Add( rect, opaque && i );
+		if ( area && exposed )
+			*exposed |= 1u << i;
 		const std::pair score{ onOutput, area };
 		if ( area && score > best )
 		{

@@ -351,11 +351,12 @@ namespace gamescope
 
         uint32_t GetScale() const;
 
-        void Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb = nullptr, const FrameInfo_t::Layer_t *pLayer = nullptr );
+        enum class Attachment { Skipped, Attached, Retry };
+        Attachment Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb = nullptr, const FrameInfo_t::Layer_t *pLayer = nullptr );
         // If the layer places a client surface's buffer on the plane, stores
         // the surface and the host's scanout tranche for the plane in
         // *pScanoutPlane.
-        void Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane = nullptr );
+        Attachment Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane = nullptr );
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
         void Commit();
@@ -1568,17 +1569,6 @@ namespace gamescope
         }
     }
 
-    static app_viewport::Rect LayerRect( const FrameInfo_t::Layer_t &layer )
-    {
-        return app_viewport::Rect
-        {
-            int32_t( -layer.offset.x ),
-            int32_t( -layer.offset.y ),
-            uint32_t( ceil( layer.tex->width() / double( layer.scale.x ) ) ),
-            uint32_t( ceil( layer.tex->height() / double( layer.scale.y ) ) ),
-        };
-    }
-
     void CWaylandConnector::UpdateViewport( const FrameInfo_t *pFrameInfo )
     {
         std::optional<app_viewport::Rect> oApp;
@@ -1590,7 +1580,7 @@ namespace gamescope
             const int nAppLayer = ( pFrameInfo->bFadingOut && pFrameInfo->layers.count() >= 2 &&
                                     pFrameInfo->layers.get( 1 ).zpos == g_zposBase ) ? 1 : 0;
             if ( pFrameInfo->layers.count() > nAppLayer && pFrameInfo->layers.get( nAppLayer ).tex != nullptr )
-                oApp = LayerRect( pFrameInfo->layers.get( nAppLayer ) );
+                oApp = pFrameInfo->layers.get( nAppLayer ).OutputRect();
         }
 
         const app_viewport::Rect output{ 0, 0, g_nOutputWidth, g_nOutputHeight };
@@ -1656,6 +1646,9 @@ namespace gamescope
         const app_viewport::Rect frameViewport = GetViewport();
 
         bool bNeedsFullComposite = false;
+        uint32_t firstGuestPlane = 0;
+        if ( pFrameInfo->presentation )
+            *pFrameInfo->presentation = {};
 
         if ( !m_bVisible )
         {
@@ -1684,7 +1677,7 @@ namespace gamescope
             for ( int i = 0; i < pFrameInfo->layers.count(); i++ )
             {
                 const auto &layer = pFrameInfo->layers.get( i );
-                bNeedsFullComposite |= layer.tex && !layer.tex->GetBackendFb();
+                bNeedsFullComposite |= layer.tex && ( !layer.tex->GetBackendFb() || layer.opacity != 1.0f );
                 if ( layer.acquirePoint && ( !cv_wayland_explicit_sync || !m_pBackend->m_pSyncManager || m_pBackend->m_bSyncFailed ) )
                     bNeedsFullComposite = true; // Vulkan consumes the pending acquire.
             }
@@ -1706,7 +1699,7 @@ namespace gamescope
                     // The toplevel has no subsurface position. Its clipped buffer
                     // must start at the viewport origin and fill the whole window.
                     bNeedsBacking = layer.tex == nullptr || layer.hasAlpha() || layer.opacity != 1.0f ||
-                                    !LayerRect( layer ).Contains( frameViewport );
+                                    !layer.OutputRect().Contains( frameViewport );
                 }
 
                 uint32_t uCurrentPlane = 0;
@@ -1729,9 +1722,20 @@ namespace gamescope
                         } );
                 }
 
+                firstGuestPlane = uCurrentPlane;
                 ScanoutTrancheForwarder::Plane scanoutPlanes[std::size( m_Planes )];
                 for ( int i = 0; uCurrentPlane < std::size( m_Planes ); i++ )
-                    m_Planes[uCurrentPlane++].Present( i < pFrameInfo->layers.count() ? &pFrameInfo->layers.get( i ) : nullptr, frameViewport, &scanoutPlanes[i] );
+                {
+                    const auto *layer = i < pFrameInfo->layers.count() ? &pFrameInfo->layers.get( i ) : nullptr;
+                    const auto attachment = m_Planes[uCurrentPlane++].Present( layer, frameViewport, &scanoutPlanes[i] );
+                    if ( pFrameInfo->presentation && layer && layer->childPresentation && layer->opacity > 0.0f )
+                    {
+                        if ( attachment == CWaylandPlane::Attachment::Attached )
+                            pFrameInfo->presentation->sampled |= 1u << i;
+                        else if ( attachment == CWaylandPlane::Attachment::Retry )
+                            pFrameInfo->presentation->retry |= 1u << i;
+                    }
+                }
 
                 for ( const ScanoutTrancheForwarder::Offer &offer : m_ScanoutTranches.Forward( scanoutPlanes ) )
                     wlserver_forward_scanout_feedback( offer.surface, offer.oTranche ? &*offer.oTranche : nullptr );
@@ -1766,14 +1770,26 @@ namespace gamescope
                 compositeLayer.ctm = nullptr;
                 compositeLayer.colorspace = pFrameInfo->outputEncodingEOTF == EOTF_PQ ? GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ : GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
-                m_Planes[0].Present( &compositeLayer, frameViewport );
+                const auto attachment = m_Planes[0].Present( &compositeLayer, frameViewport );
+                if ( pFrameInfo->presentation )
+                {
+                    const uint32_t visible = pFrameInfo->VisibleChildLayers( frameViewport );
+                    if ( attachment == CWaylandPlane::Attachment::Attached )
+                        pFrameInfo->presentation->sampled = visible;
+                    else if ( attachment == CWaylandPlane::Attachment::Retry )
+                        pFrameInfo->presentation->retry = visible;
+                }
 
                 for ( size_t i = 1; i < std::size( m_Planes ); i++ )
                     m_Planes[i].Present( nullptr, frameViewport );
             }
         }
 
-        RequestPresentationFeedback( NestedContentPlane( m_Planes ) );
+        uint32_t exposedPlanes = 0;
+        const bool directFeedback = pFrameInfo->presentation && !bNeedsFullComposite;
+        RequestPresentationFeedback( NestedContentPlane( m_Planes, directFeedback ? &exposedPlanes : nullptr ) );
+        if ( directFeedback )
+            pFrameInfo->presentation->sampled &= exposedPlanes >> firstGuestPlane;
 
         m_PendingFeedbacks.back().composite = bNeedsFullComposite;
         // Only a single visible image has an unambiguous guest-to-host join.
@@ -2215,7 +2231,7 @@ namespace gamescope
                  state.bOpaque, IsOnOutput() };
     }
 
-    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb, const FrameInfo_t::Layer_t *pLayer )
+    CWaylandPlane::Attachment CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb, const FrameInfo_t::Layer_t *pLayer )
     {
         // Unmapping the toplevel makes the host drop the window, and a tiling
         // host reflows its layout around the gap, so it shows black instead.
@@ -2440,7 +2456,7 @@ namespace gamescope
             // The x/y here does nothing? Why? What is it for...
             // Use the subsurface set_position thing instead.
             if ( m_pFrame && m_bUnmappedAwaitingConfigure )
-                return;
+                return Attachment::Retry;
 
             wl_buffer *pBuffer = oState->pBuffer;
             if ( pLayer && ( pLayer->contentsReady || pLayer->acquirePoint ) && m_pBackend->SetSyncPoints( pFb, *pLayer, m_pSurface, m_pSyncSurface ) )
@@ -2458,7 +2474,7 @@ namespace gamescope
                     // buffer until the next repaint composites with the real fence.
                     m_pBackend->m_bSyncFailed = true;
                     force_repaint();
-                    return;
+                    return Attachment::Retry;
                 }
                 if ( pFb )
                     pFb->OnCompositorAcquire();
@@ -2486,6 +2502,7 @@ namespace gamescope
 
         std::unique_lock lock( m_PlaneStateLock );
         m_oCurrentPlaneState = std::move( oState );
+        return m_oCurrentPlaneState ? Attachment::Attached : Attachment::Skipped;
     }
 
     void CWaylandPlane::CommitLibDecor( libdecor_configuration *pConfiguration )
@@ -2527,7 +2544,7 @@ namespace gamescope
         return libdecor_frame_get_xdg_toplevel( m_pFrame );
     }
 
-    void CWaylandPlane::Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane )
+    CWaylandPlane::Attachment CWaylandPlane::Present( const FrameInfo_t::Layer_t *pLayer, const app_viewport::Rect &viewport, ScanoutTrancheForwarder::Plane *pScanoutPlane )
     {
         IBackendFb *pBackendFb = pLayer && pLayer->tex != nullptr ? pLayer->tex->GetBackendFb() : nullptr;
         CWaylandFb *pWaylandFb = pBackendFb ? static_cast<CWaylandFb*>( pBackendFb->EnsureImported() ) : nullptr;
@@ -2538,7 +2555,7 @@ namespace gamescope
 
         if ( pWaylandFb )
         {
-            const app_viewport::Rect layerRect = LayerRect( *pLayer );
+            const app_viewport::Rect layerRect = pLayer->OutputRect();
 
             oState = ClipPlane( WaylandPlaneState
                 {
@@ -2568,7 +2585,8 @@ namespace gamescope
 
         if ( !oState )
             pWaylandFb = nullptr;
-        Present( std::move( oState ), pWaylandFb, pWaylandFb ? pLayer : nullptr );
+        const auto result = Present( std::move( oState ), pWaylandFb, pWaylandFb ? pLayer : nullptr );
+        return pWaylandFb ? result : Attachment::Skipped;
     }
 
     void CWaylandConnector::UpdateOutputRefresh( wl_output *pChangedOutput )

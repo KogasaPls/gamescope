@@ -161,10 +161,17 @@ static uint64_t guest_frame_id( uint32_t surface, uint32_t seq )
 	return uint64_t( surface ) << 32 | seq;
 }
 
+static wlserver_commit_feedback take_commit_feedback( wlserver_wl_surface_info *surface )
+{
+	auto feedback = surface->feedbackByCommit.extract( surface->wlr->current.seq );
+	return feedback.empty() ? wlserver_commit_feedback{} : std::move( feedback.mapped() );
+}
+
 ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, wlserver_buffer_sync sync )
 {
 	auto wl_surf = get_wl_surface_info( surf );
 
+	auto feedback = take_commit_feedback( wl_surf );
 	const auto& pFeedback = wlserver_surface_swapchain_feedback(surf);
 
 	if ( sync.acquire && cv_drm_debug_syncobj_force_wait_on_commit && !sync.acquire->Wait() )
@@ -176,8 +183,8 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, 
 		wlserver_surface_is_async(surf),
 		wlserver_surface_is_fifo(surf),
 		pFeedback,
-		std::move(wl_surf->pending_presentation_feedbacks),
-		std::move( wl_surf->present_timing ),
+		std::move( feedback.feedbacks ),
+		std::move( feedback.timing ),
 		std::move( sync.acquire ),
 		std::move( sync.release ),
 	};
@@ -188,8 +195,6 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, 
 		pixman_box32_t *pDamageRects = pixman_region32_rectangles( &surf->buffer_damage, &nDamageRects );
 		newEntry.damage.assign( pDamageRects, pDamageRects + nDamageRects );
 	}
-	wl_surf->present_timing = {};
-	wl_surf->pending_presentation_feedbacks.clear();
 	wl_surf->oCurrentPresentMode = std::nullopt;
 	// An untimed commit still advances its swapchain's relative anchor.
 	if ( !newEntry.present_timing.route && !wl_surf->gamescope_swapchains.empty() )
@@ -224,6 +229,44 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 	}
 
 	nudge_steamcompmgr();
+}
+
+// A popup may belong to another popup, and either can contain subsurfaces.
+static struct wlr_surface *surface_tree_root( struct wlr_surface *surface )
+{
+	while ( surface )
+	{
+		surface = wlr_surface_get_root_surface( surface );
+		auto *xdg = wlr_xdg_surface_try_from_wlr_surface( surface );
+		if ( !xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup )
+			break;
+		surface = xdg->popup->parent;
+	}
+	return surface;
+}
+
+static void damage_child_root( struct wlr_surface *surface )
+{
+	auto *root = surface_tree_root( surface );
+	if ( root && root != surface )
+	{
+		wlserver.non_toplevel_commit_queue.push_back( { wlserver_surface_get_ref( root ) } );
+		nudge_steamcompmgr();
+	}
+}
+
+static void handle_child_map( struct wl_listener *listener, void * )
+{
+	wlserver_wl_surface_info *info = wl_container_of( listener, info, map );
+	damage_child_root( info->wlr );
+}
+
+static void handle_child_unmap( struct wl_listener *listener, void * )
+{
+	wlserver_wl_surface_info *info = wl_container_of( listener, info, unmap );
+	info->childPresentation.reset();
+	// The old parent is still available here, even on role destruction.
+	damage_child_root( info->wlr );
 }
 
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
@@ -268,7 +311,9 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
 	if ( tex == NULL )
 	{
-		get_wl_surface_info( wlr_surface )->pChildReleasePoint.reset();
+		surface->pChildReleasePoint.reset();
+		surface->childPresentation.reset();
+		take_commit_feedback( surface ).Discard();
 		return;
 	}
 
@@ -294,13 +339,21 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	          wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
 	{
 		// The surface tree may paint this image again after the host releases it.
-		get_wl_surface_info( wlr_surface )->pChildReleasePoint = entry.pReleasePoint;
-		// Popups and subsurfaces need to import their buffer before the surface tree
-		// can be painted. Save the commit in the queue for doing this later.
+		surface->pChildReleasePoint = entry.pReleasePoint;
+		auto root = wlserver_surface_get_ref( surface_tree_root( wlr_surface ) );
+		std::shared_ptr<wlserver_child_presentation> presentation;
+		if ( !entry.presentation_feedbacks.empty() || entry.present_timing.HasFeedback() )
 		{
-			std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
-			wlserver.non_toplevel_commit_queue.push_back( std::move( entry ) );
+			presentation = std::make_shared<wlserver_child_presentation>();
+			presentation->root = root;
+			presentation->surface = wlserver_surface_get_ref( wlr_surface );
+			presentation->feedbacks = std::move( entry.presentation_feedbacks );
+			presentation->timing = std::move( entry.present_timing );
+			presentation->queued = get_time_in_nanos();
 		}
+		surface->childPresentation = presentation;
+		wlserver.non_toplevel_commit_queue.push_back( { std::move( root ), buf,
+			std::move( entry.pReleasePoint ), std::move( presentation ) } );
 		nudge_steamcompmgr();
 	}
 	else
@@ -811,39 +864,6 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		surf->xdg_surface = nullptr;
 	}
 
-	std::vector<ResListEntry_t> discarded_commits;
-	{
-		std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
-		std::erase_if( wlserver.non_toplevel_commit_queue,
-			[surf = surf->wlr, &discarded_commits]( auto &entry ) {
-				if ( entry.surf != surf )
-					return false;
-				discarded_commits.push_back( std::move( entry ) );
-				return true;
-			} );
-	}
-	for ( auto &entry : discarded_commits )
-	{
-		wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-		if ( entry.buf )
-			wlr_buffer_unlock( entry.buf );
-	}
-
-	{
-		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-		for ( auto it = deferred.begin(); it != deferred.end(); )
-		{
-			if ( it->surf != surf->wlr )
-			{
-				++it;
-				continue;
-			}
-
-			wlserver_presentation_feedback_discard( it->presentation_feedbacks );
-			it = deferred.erase( it );
-		}
-	}
-
 	if ( surf->wlr == wlserver.mouse_focus_surface )
 	{
 		wlserver_release_held_pointer_buttons();
@@ -883,8 +903,8 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		}
 	}
 
-	wlserver_presentation_feedback_discard( surf->pending_presentation_feedbacks );
-	wlserver_present_timing_discard( surf->present_timing );
+	for ( auto &[seq, feedback] : surf->feedbackByCommit )
+		feedback.Discard();
 
 	if ( surf->pSyncobjSurface )
 	{
@@ -907,6 +927,8 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 
 	if ( surf->frameLogSurface )
 		wl_list_remove( &surf->frameLogCommit.link );
+	wl_list_remove( &surf->map.link );
+	wl_list_remove( &surf->unmap.link );
 	wl_list_remove( &surf->commit.link );
 	wl_list_remove( &surf->destroy.link );
 
@@ -930,6 +952,11 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 
 	wl_surface_info->destroy.notify = handle_wl_surface_destroy;
 	wl_signal_add( &wlr_surf->events.destroy, &wl_surface_info->destroy );
+
+	wl_surface_info->map.notify = handle_child_map;
+	wl_signal_add( &wlr_surf->events.map, &wl_surface_info->map );
+	wl_surface_info->unmap.notify = handle_child_unmap;
+	wl_signal_add( &wlr_surf->events.unmap, &wl_surface_info->unmap );
 
 	wl_surface_info->commit.notify = handle_wl_surface_commit;
 	wl_signal_add( &wlr_surf->events.commit, &wl_surface_info->commit );
@@ -1202,8 +1229,11 @@ static void gamescope_swapchain_handle_resource_destroy( struct wl_resource *res
 		gamescope_swapchain_destroy_co( resource );
 		std::erase(wl_surface_info->gamescope_swapchains, resource);
 		// An armed request is surface state and must not pace the next swapchain.
-		if ( wl_surface_info->present_timing.route && !wl_surface_info->present_timing.route->resource )
-			wl_surface_info->present_timing = {};
+		for ( auto &[seq, feedback] : wl_surface_info->feedbackByCommit )
+		{
+			if ( feedback.timing.route && !feedback.timing.route->resource )
+				feedback.timing = {};
+		}
 	}
 }
 
@@ -1307,9 +1337,9 @@ static void gamescope_swapchain_set_present_time( struct wl_client *client, stru
 	auto route = s_PresentTimingRoutes.find( resource );
 	if ( wl_info && route != s_PresentTimingRoutes.end() )
 	{
-		wlserver_present_timing_discard( wl_info->present_timing );
+		wlserver_present_timing_discard( wl_info->PendingFeedback().timing );
 		uint64_t target = (uint64_t(desired_present_time_hi) << 32) | desired_present_time_lo;
-		wl_info->present_timing = {
+		wl_info->PendingFeedback().timing = {
 			.target = target,
 			.google_feedback = VkPresentTimeGOOGLE{ present_id, target },
 			.route = route->second,
@@ -1326,8 +1356,8 @@ static void gamescope_swapchain_set_present_timing( struct wl_client *client, st
 	auto *info = static_cast<wlserver_wl_surface_info *>( wl_resource_get_user_data( resource ) );
 	if ( info )
 	{
-		wlserver_present_timing_discard( info->present_timing );
-		info->present_timing = {};
+		wlserver_present_timing_discard( info->PendingFeedback().timing );
+		info->PendingFeedback().timing = {};
 	}
 	// A zero serial only clears, whatever target it carries.
 	if ( !serial_hi && !serial_lo )
@@ -1344,15 +1374,15 @@ static void gamescope_swapchain_set_present_timing( struct wl_client *client, st
 		wlserver_present_timing_discard( timing );
 		return;
 	}
-	info->present_timing = std::move( timing );
+	info->PendingFeedback().timing = std::move( timing );
 }
 
 static void gamescope_swapchain_add_present_time_feedback( struct wl_client *, struct wl_resource *resource,
 	uint32_t present_id, uint32_t target_hi, uint32_t target_lo )
 {
 	auto *info = static_cast<wlserver_wl_surface_info *>( wl_resource_get_user_data( resource ) );
-	if ( info && info->present_timing.serial && info->present_timing.route->resource == resource )
-		info->present_timing.google_feedback = VkPresentTimeGOOGLE{ present_id, (uint64_t(target_hi) << 32) | target_lo };
+	if ( info && info->PendingFeedback().timing.serial && info->PendingFeedback().timing.route->resource == resource )
+		info->PendingFeedback().timing.google_feedback = VkPresentTimeGOOGLE{ present_id, (uint64_t(target_hi) << 32) | target_lo };
 }
 
 static void gamescope_swapchain_set_present_mode( struct wl_client *client, struct wl_resource *resource, uint32_t present_mode )
@@ -1867,7 +1897,7 @@ static void presentation_time_feedback( struct wl_client *client, struct wl_reso
 	// The resource holds its own reference so the destructor can null a handle no commit cites.
 	wl_resource_set_implementation( feedback->resource, NULL, new wlserver_presentation_feedback_ref( feedback ), presentation_feedback_handle_resource_destroy );
 
-	wl_surface_info->pending_presentation_feedbacks.emplace_back( std::move( feedback ) );
+	wl_surface_info->PendingFeedback().feedbacks.emplace_back( std::move( feedback ) );
 }
 
 static const struct wp_presentation_interface presentation_time_impl = {
@@ -1944,6 +1974,12 @@ void wlserver_presentation_feedback_discard( std::vector<wlserver_presentation_f
 		wl_resource_destroy( feedback->resource );
 	}
 	presentation_feedbacks.clear();
+}
+
+void wlserver_commit_feedback::Discard()
+{
+	wlserver_present_timing_discard( timing );
+	wlserver_presentation_feedback_discard( feedbacks );
 }
 
 ///////////////////////
@@ -3266,17 +3302,6 @@ void wlserver_run(void)
 	}
 
 	{
-		std::unique_lock lock4(wlserver.non_toplevel_commit_lock);
-		for ( auto &entry : wlserver.non_toplevel_commit_queue )
-		{
-			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-			if ( entry.buf )
-				wlr_buffer_unlock( entry.buf );
-		}
-		wlserver.non_toplevel_commit_queue.clear();
-	}
-
-	{
 		std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
 		wlserver.xdg_wins.clear();
 	}
@@ -3292,13 +3317,6 @@ void wlserver_run(void)
 	wlserver_lock();
 	wlserver.wlr.xwayland_servers.clear();
 
-	{
-		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-		for ( auto &entry : deferred )
-			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-		deferred.clear();
-	}
-
 	wl_list_remove( &new_surface_listener.link );
 	wl_list_remove( &new_input_listener.link );
 	wl_list_remove( &wlserver.new_pointer_constraint.link );
@@ -3312,6 +3330,17 @@ void wlserver_run(void)
 #endif
 
 	wl_display_destroy_clients(wlserver.display);
+	for ( auto &entry : wlserver.non_toplevel_commit_queue )
+	{
+		if ( entry.presentation )
+			entry.presentation->Discard();
+		wlr_buffer_unlock( entry.buf );
+	}
+	wlserver.non_toplevel_commit_queue.clear();
+	for ( auto &feedback : wlserver.childPresentations )
+		feedback->Discard();
+	wlserver.childPresentations.clear();
+
 	wl_display_destroy(wlserver.display);
 	pixman_region32_fini( &wlserver.confine );
     wlserver.display = NULL;
@@ -4641,23 +4670,6 @@ std::vector<ResListEntry_t> wlserver_xdg_commit_queue()
 		commits = std::move(wlserver.xdg_commit_queue);
 	}
 	return commits;
-}
-
-std::vector<ResListEntry_t> wlserver_non_toplevel_commit_queue()
-{
-	std::vector<ResListEntry_t> commits;
-	{
-		std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
-		commits = std::move(wlserver.non_toplevel_commit_queue);
-	}
-	return commits;
-}
-
-std::vector<NonToplevelCommit_t> &wlserver_non_toplevel_deferred_commits()
-{
-	assert( wlserver_is_lock_held() );
-
-	return wlserver.non_toplevel_deferred_commits;
 }
 
 uint32_t wlserver_make_new_xwayland_server()
