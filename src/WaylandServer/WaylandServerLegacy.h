@@ -5,6 +5,7 @@
 #include "SwapchainTiming.h"
 #include "../Timeline.h"
 #include <memory>
+#include <map>
 #include <optional>
 #include <vector>
 #include "vulkan_include.h"
@@ -65,6 +66,23 @@ struct wlserver_surface_ref
 	struct wlr_surface *pSurface = nullptr;
 };
 
+struct wlserver_commit_feedback
+{
+	std::vector<wlserver_presentation_feedback_ref> feedbacks;
+	gamescope::PresentTiming timing;
+
+	bool Pending() const { return !feedbacks.empty() || timing.HasFeedback(); }
+	void Discard();
+};
+
+struct wlserver_child_presentation : wlserver_commit_feedback
+{
+	std::shared_ptr<wlserver_surface_ref> root;
+	std::shared_ptr<wlserver_surface_ref> surface;
+	uint64_t queued = 0;
+	std::vector<uint64_t> missedOutputs;
+};
+
 // wlroots moves this pair with the buffer through synchronized child commits.
 struct wlserver_buffer_sync
 {
@@ -90,6 +108,8 @@ struct wlserver_wl_surface_info
 
 	struct wlr_surface *wlr = nullptr;
 	struct wl_listener commit;
+	struct wl_listener map;
+	struct wl_listener unmap;
 	struct wl_listener frameLogCommit;
 	uint32_t frameLogSurface = 0;
 	struct wl_listener destroy;
@@ -97,10 +117,12 @@ struct wlserver_wl_surface_info
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback = {};
 	std::optional<VkPresentModeKHR> oCurrentPresentMode;
 
-	std::vector<wlserver_presentation_feedback_ref> pending_presentation_feedbacks;
+	// wlroots can cache several submitted states before applying the first one.
+	std::map<uint32_t, wlserver_commit_feedback> feedbackByCommit;
+	wlserver_commit_feedback &PendingFeedback() { return feedbackByCommit[wlr->pending.seq]; }
+	std::weak_ptr<wlserver_child_presentation> childPresentation;
 
 	std::vector<struct wl_resource *> gamescope_swapchains;
-	gamescope::PresentTiming present_timing;
 
 	uint64_t last_refresh_cycle = 0;
 	uint64_t last_refresh_interval = 0;
