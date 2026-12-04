@@ -1,5 +1,5 @@
 > This fork carries Gamescope patches, mostly for the nested Wayland backend.
-> [Read the patch guide](https://github.com/KogasaPls/patch-collection/blob/main/projects/gamescope.md) or [browse the full stack](https://github.com/KogasaPls/gamescope/tree/patched/full-stack).
+> [Read the patch guide](https://github.com/KogasaPls/patches/blob/main/projects/gamescope.md) or [browse the full stack](https://github.com/KogasaPls/gamescope/tree/patched/full-stack).
 
 ## gamescope: the micro-compositor formerly known as steamcompmgr
 
