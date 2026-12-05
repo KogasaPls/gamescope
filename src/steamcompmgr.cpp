@@ -8681,7 +8681,12 @@ static PooledImage_t *GetOverrideBlitImage( steamcompmgr_win_t *w, CVulkanTextur
 static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image, const std::shared_ptr<gamescope::CAcquireTimelinePoint> &pAcquirePoint, struct wlr_buffer *pBuffer )
 {
 	if ( pAcquirePoint )
-		return VulkanTimelinePoint_t{ pAcquirePoint->GetTimeline()->ToVkSemaphore(), pAcquirePoint->GetPoint() };
+	{
+		auto semaphore = pAcquirePoint->GetTimeline()->ToVkSemaphore();
+		if ( !semaphore )
+			return std::nullopt;
+		return VulkanTimelinePoint_t{ std::move( semaphore ), pAcquirePoint->GetPoint() };
+	}
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
 	if ( !wlr_buffer_get_dmabuf( pBuffer, &dmabuf ) )
@@ -8970,13 +8975,14 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		overscanScaleRatio = flOldOverscanScale;
 
 		PooledImage_t *pTempImage = GetTempUpscaleImage( pUpscaleFocus, g_nOutputWidth, g_nOutputHeight, g_output.uOutputFormat );
-		if ( pTempImage )
+		auto acquire = newCommit->pAcquirePoint->GetTimeline()->ToVkSemaphore();
+		if ( pTempImage && acquire )
 		{
 			const uint64_t ulNextReleasePoint = ++pTempImage->ulLastPoint;
 
 			std::unique_ptr<CVulkanCmdBuffer> pCommandBuffer = g_device.commandBuffer();
 			
-			pCommandBuffer->AddDependency( newCommit->pAcquirePoint->GetTimeline()->ToVkSemaphore(), newCommit->pAcquirePoint->GetPoint() );
+			pCommandBuffer->AddDependency( std::move( acquire ), newCommit->pAcquirePoint->GetPoint() );
 			pCommandBuffer->AddSignal( pTempImage->pReleaseTimeline->ToVkSemaphore(), ulNextReleasePoint );
 
 			if ( pUpscaleFocus->oLastPreemptiveUpscaleSeqNo )
