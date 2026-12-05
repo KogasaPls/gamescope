@@ -32,6 +32,7 @@
 #include "backend.h"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
+#include "atom_property.hpp"
 #include <X11/X.h>
 #include <X11/Xlib.h>
 #include <X11/Xcursor/Xcursor.h>
@@ -5920,8 +5921,8 @@ get_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w)
 		return;
 	}
 
-	Atom *props = (Atom *)data;
-	for (size_t i = 0; i < nitems; i++) {
+	const std::span<const Atom> props = gamescope::AtomsFromProperty(type, format, nitems, data);
+	for (size_t i = 0; i < props.size(); i++) {
 		if (props[i] == ctx->atoms.netWMStateFullscreenAtom) {
 			w->isFullscreen = true;
 		} else if (props[i] == ctx->atoms.netWMStateMaximizedHorzAtom ||
@@ -6744,8 +6745,8 @@ handle_net_wm_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEv
 	if (XGetWindowProperty(ctx->dpy, w->xwayland().id, ctx->atoms.netWMStateAtom,
 			0, 2048, false, AnyPropertyType, &type, &format, &nitems, &bytesAfter,
 			&data) == Success && data) {
-		if (type == XA_ATOM)
-			atoms.assign((Atom *)data, (Atom *)data + nitems);
+		const std::span<const Atom> props = gamescope::AtomsFromProperty(type, format, nitems, data);
+		atoms.assign(props.begin(), props.end());
 		XFree(data);
 	}
 
