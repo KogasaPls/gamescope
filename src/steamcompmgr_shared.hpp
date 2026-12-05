@@ -179,6 +179,8 @@ struct steamcompmgr_win_t {
 
 	bool unlockedForFrameCallback = false;
 	bool receivedDoneCommit = false;
+	// Subsurface and popup commits, maps and unmaps, which create no commit_t.
+	uint64_t childCommitCount = 0;
 
 	std::shared_ptr<std::string> engineName;
 
