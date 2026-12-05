@@ -1537,13 +1537,35 @@ std::shared_ptr<VulkanTimelineSemaphore_t> CVulkanDevice::ImportTimelineSemaphor
 		.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
 		.fd = dup( pTimeline->GetSyncobjFd() ),
 	};
+	if ( importFdInfo.fd < 0 )
+	{
+		vk_log.errorf_errno( "Failed to duplicate the timeline fd" );
+		return nullptr;
+	}
 	if ( ( res = vk.ImportSemaphoreFdKHR( m_device, &importFdInfo ) ) != VK_SUCCESS )
 	{
+		close( importFdInfo.fd );
 		vk_errorf( res, "vkImportSemaphoreFdKHR failed" );
 		return nullptr;
 	}
 
 	return pSemaphore;
+}
+
+bool CVulkanCmdBuffer::AddLayerDependencies( const FrameInfo_t &frame )
+{
+	for ( int i = 0; i < frame.layers.count(); i++ )
+	{
+		const auto &layer = frame.layers.get( i );
+		if ( layer.acquirePoint )
+		{
+			auto semaphore = layer.acquirePoint->GetTimeline()->ToVkSemaphore();
+			if ( !semaphore )
+				return false;
+			AddDependency( std::move( semaphore ), layer.acquirePoint->GetPoint() );
+		}
+	}
+	return true;
 }
 
 void CVulkanCmdBuffer::AddDependency( std::shared_ptr<VulkanTimelineSemaphore_t> pTimelineSemaphore, uint64_t ulPoint )
@@ -4202,6 +4224,9 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, 
 
 	auto cmdBuffer = g_device.commandBuffer();
 
+	if ( !cmdBuffer || !cmdBuffer->AddLayerDependencies( *frameInfo ) )
+		return std::nullopt;
+
 	for (uint32_t i = 0; i < EOTF_Count; i++)
 		cmdBuffer->bindColorMgmtLuts(i, frameInfo->shaperLut[i], frameInfo->lut3D[i]);
 
@@ -4480,14 +4505,8 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	const bool bPreemptiveUpscale = pOutputOverride != nullptr && pInCommandBuffer != nullptr;
 	auto cmdBuffer = pInCommandBuffer ? std::move( pInCommandBuffer ) : g_device.commandBuffer();
 
-	// Subsurfaces and popups are fenced by the client's acquire point. Wait on it on
-	// the GPU rather than on this thread to avoid stalling the compositor.
-	for ( int i = 0; i < frameInfo->layers.count(); i++ )
-	{
-		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
-		if ( layer.acquirePoint )
-			cmdBuffer->AddDependency( layer.acquirePoint->GetTimeline()->ToVkSemaphore(), layer.acquirePoint->GetPoint() );
-	}
+	if ( !cmdBuffer || !cmdBuffer->AddLayerDependencies( *frameInfo ) )
+		return std::nullopt;
 
 	const std::optional<uint32_t> oTimingSlot = CompositeTimingBegin( cmdBuffer.get() );
 
