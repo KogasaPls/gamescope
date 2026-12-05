@@ -3072,6 +3072,7 @@ static bool paint_pipewire()
 		return false;
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
+	uint64_t ulFocusChildCommits = pFocus->focusWindow->childCommitCount;
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
 	// Combine the underlay and decoration commits so damage to any of them, or a change
 	// in the set itself, pushes a new frame.
@@ -3085,8 +3086,8 @@ static bool paint_pipewire()
 
 	// A new consumer or buffer format needs a first frame even on a static desktop.
 	const std::array captureFrame = { ulCaptureGeneration, s_pPipewireBuffer->format_generation,
-		ulFocusCommitId, ulOverrideCommitId, ulUnderlayCommitId, ulDecorationCommitId };
-	static std::optional<std::array<uint64_t, 6>> lastSubmittedFrame;
+		ulFocusCommitId, ulFocusChildCommits, ulOverrideCommitId, ulUnderlayCommitId, ulDecorationCommitId };
+	static std::optional<std::array<uint64_t, 7>> lastSubmittedFrame;
 	if ( lastSubmittedFrame == captureFrame )
 		return false;
 
@@ -9133,6 +9134,7 @@ static void check_new_non_toplevel_res()
 				{
 					pRootWin = xdg_win.get();
 					xdg_win->receivedDoneCommit = true;
+					xdg_win->childCommitCount++;
 					break;
 				}
 			}
