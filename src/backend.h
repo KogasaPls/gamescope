@@ -302,6 +302,8 @@ namespace gamescope
         // The nested pointer moved, or the mapping from it to the host changed.
         // May be called from any thread.
         virtual void CursorMoved() {}
+
+        virtual void SetPointerConfined( bool bConfined ) {}
     };
 
     class IBackendFb : public IRcObject
