@@ -301,6 +301,8 @@ namespace gamescope
         virtual void RevokeSelection( GamescopeSelection eSelection ) {}
 
         virtual bool ShouldPaintCursor( bool bForceRelative ) { return bForceRelative; }
+
+        virtual void SetPointerConfined( bool bConfined ) {}
     };
 
     class IBackendFb : public RcObjectOverridable
