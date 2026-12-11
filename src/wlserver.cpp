@@ -122,7 +122,9 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
 
 static void wlserver_update_cursor_constraint();
 static void handle_pointer_constraint(struct wl_listener *listener, void *data);
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint );
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, struct wlr_surface *pAppliedSurface );
+static bool wlserver_constraint_is_adopted();
+static struct wlr_pointer_constraint_v1 *wlserver_constraint_for_focus( struct wlr_surface *pFocus );
 struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurface );
 bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press );
 
@@ -203,7 +205,7 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, 
 	struct wlr_surface *pConstraintSurface = wlserver_surface_to_main_surface( surf );
 
 	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( pConstraint && pConstraint->surface == pConstraintSurface )
+	if ( pConstraint && pConstraint->surface == pConstraintSurface && !wlserver_constraint_is_adopted() )
 		wlserver_update_cursor_constraint();
 
 	return newEntry;
@@ -893,6 +895,11 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 
 	if ( surf->wlr == wlserver.kb_focus_surface )
 		wlserver.kb_focus_surface = nullptr;
+
+	// A constraint on this surface is destroyed with it; an adopted one names
+	// another surface and outlives it.
+	if ( surf->wlr == wlserver.mouse_constraint_surface && wlserver_constraint_is_adopted() )
+		wlserver_constrain_cursor( nullptr, nullptr );
 
 	wlserver.current_dropdown_surfaces.erase( surf->wlr );
 
@@ -3414,8 +3421,8 @@ void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 
 	if ( bConstrain )
 	{
-		struct wlr_pointer_constraint_v1 *constraint = wlr_pointer_constraints_v1_constraint_for_surface( wlserver.constraints, surface, wlserver.wlr.seat );
-		wlserver_constrain_cursor( constraint );
+		struct wlr_pointer_constraint_v1 *constraint = wlserver_constraint_for_focus( surface );
+		wlserver_constrain_cursor( constraint, constraint ? surface : nullptr );
 	}
 }
 
@@ -3946,9 +3953,9 @@ static void wlserver_warp_to_constraint_hint()
 
 // Keyboard focus can install the next constraint before mousefocus()
 // records the pending handoff. Preserve its initial warp until release.
-static bool wlserver_constraint_waits_for_focus( const wlr_pointer_constraint_v1 *constraint )
+static bool wlserver_constraint_waits_for_focus()
 {
-	return constraint->surface != wlserver.mouse_focus_surface &&
+	return wlserver.mouse_constraint_surface != wlserver.mouse_focus_surface &&
 		( wlserver.pending_mouse_focus.bPending || wlserver.wlr.seat->pointer_state.button_count > 0 );
 }
 
@@ -3957,7 +3964,16 @@ static void wlserver_update_cursor_constraint()
 	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 	pixman_region32_t *pRegion = &pConstraint->region;
 
-	if ( wlserver_constraint_waits_for_focus( pConstraint ) )
+	if ( wlserver_constraint_waits_for_focus() )
+	{
+		pixman_region32_clear( &wlserver.confine );
+		return;
+	}
+
+	// An adopted constraint's region is in the coordinates of the surface it
+	// names, not the one it is applied to. It confines to the whole surface,
+	// which wlserver_clampcursor() already does.
+	if ( wlserver_constraint_is_adopted() )
 	{
 		pixman_region32_clear( &wlserver.confine );
 		return;
@@ -3986,12 +4002,58 @@ static void wlserver_update_cursor_constraint()
 		pixman_region32_clear(&wlserver.confine);
 }
 
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint )
+static bool wlserver_constraint_is_adopted()
 {
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	return pConstraint && pConstraint->surface != wlserver.mouse_constraint_surface;
+}
+
+static struct wlr_pointer_constraint_v1 *wlserver_constraint_for_focus( struct wlr_surface *pFocus )
+{
+	if ( !pFocus )
+		return nullptr;
+
+	struct wl_client *pFocusClient = wl_resource_get_client( pFocus->resource );
+	std::vector<struct wlr_pointer_constraint_v1 *> constraints;
+	std::vector<gamescope::wlserver_cursor::ConstraintCandidate> candidates;
+
+	struct wlr_pointer_constraint_v1 *pConstraint;
+	wl_list_for_each( pConstraint, &wlserver.constraints->constraints, link )
+	{
+		if ( pConstraint->seat != wlserver.wlr.seat )
+			continue;
+
+		constraints.push_back( pConstraint );
+		candidates.push_back( {
+			.bOnFocusSurface = pConstraint->surface == pFocus,
+			.bSameClient = wl_resource_get_client( pConstraint->surface->resource ) == pFocusClient,
+			.bConfined = pConstraint->type == WLR_POINTER_CONSTRAINT_V1_CONFINED,
+		} );
+	}
+
+	wlserver_wl_surface_info *pFocusInfo = get_wl_surface_info( pFocus );
+	int nIndex = gamescope::wlserver_cursor::pick_constraint_for_focus( candidates, pFocusInfo && pFocusInfo->x11_surface );
+	return nIndex >= 0 ? constraints[ nIndex ] : nullptr;
+}
+
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, struct wlr_surface *pAppliedSurface )
+{
+	assert( !pNewConstraint == !pAppliedSurface );
+
 	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
 
 	if ( pOldConstraint == pNewConstraint )
+	{
+		if ( wlserver.mouse_constraint_surface == pAppliedSurface )
+			return;
+
+		// Keyboard focus moved between two surfaces of the same Xwayland and
+		// the constraint now applies to the other one.
+		wlserver.SetMouseConstraint( pNewConstraint, pAppliedSurface );
+		wlserver.mouse_constraint_requires_warp = true;
+		wlserver_update_cursor_constraint();
 		return;
+	}
 
 	if ( pOldConstraint )
 	{
@@ -4001,7 +4063,7 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 		wlr_pointer_constraint_v1_send_deactivated( pOldConstraint );
 	}
 
-	wlserver.SetMouseConstraint( pNewConstraint );
+	wlserver.SetMouseConstraint( pNewConstraint, pAppliedSurface );
 
 	if ( !pNewConstraint )
 	{
@@ -4037,7 +4099,7 @@ void handle_constraint_destroy(struct wl_listener *listener, void *data)
 	{
 		wlserver_warp_to_constraint_hint();
 
-		wlserver.SetMouseConstraint( nullptr );
+		wlserver.SetMouseConstraint( nullptr, nullptr );
 		pixman_region32_clear( &wlserver.confine );
 	}
 
@@ -4057,8 +4119,8 @@ static void handle_pointer_constraint(struct wl_listener *listener, void *data)
 	pGamescopeConstraint->destroy.notify = handle_constraint_destroy;
 	wl_signal_add(&pConstraint->events.destroy, &pGamescopeConstraint->destroy);
 
-	if ( wlserver.kb_focus_surface && wlserver.kb_focus_surface == pConstraint->surface )
-		wlserver_constrain_cursor(pConstraint);
+	if ( wlserver_constraint_for_focus( wlserver.kb_focus_surface ) == pConstraint )
+		wlserver_constrain_cursor( pConstraint, wlserver.kb_focus_surface );
 }
 
 static bool wlserver_apply_constraint( double *dx, double *dy )
@@ -4068,7 +4130,7 @@ static bool wlserver_apply_constraint( double *dx, double *dy )
 	// A constraint set for a surface that does not have the pointer yet cannot
 	// bound the coordinates of the surface that does, and a locked one would
 	// refuse every motion until the held button is released.
-	if ( pConstraint && wlserver_constraint_waits_for_focus( pConstraint ) )
+	if ( pConstraint && wlserver_constraint_waits_for_focus() )
 		return true;
 
 	if ( pConstraint )

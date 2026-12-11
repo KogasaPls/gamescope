@@ -172,13 +172,19 @@ struct wlserver_t {
 	bool physical_cursor_move = false;
 	pixman_region32_t confine;
 	std::atomic<struct wlr_pointer_constraint_v1 *> mouse_constraint = { nullptr };
+	// The surface mouse_constraint is applied to, null exactly when it is. It
+	// differs from mouse_constraint->surface when the constraint was adopted
+	// for the keyboard-focus surface of the same Xwayland. Read and written
+	// only with the wlserver lock held, and written only by SetMouseConstraint.
+	struct wlr_surface *mouse_constraint_surface = nullptr;
 
-	void SetMouseConstraint( struct wlr_pointer_constraint_v1 *pConstraint )
+	void SetMouseConstraint( struct wlr_pointer_constraint_v1 *pConstraint, struct wlr_surface *pAppliedSurface )
 	{
 		assert( wlserver_is_lock_held() );
 		// Set by wlserver only. Read by both wlserver + steamcompmgr with no
 		// need to actually be sequentially consistent.
 		mouse_constraint.store( pConstraint, std::memory_order_relaxed );
+		mouse_constraint_surface = pConstraint ? pAppliedSurface : nullptr;
 	}
 
 	struct wlr_pointer_constraint_v1 *GetCursorConstraint() const
