@@ -110,6 +110,7 @@
 #include "Utils/OutputTiming.h"
 #include "Utils/CommitQueue.h"
 #include "window_layer.hpp"
+#include "pointer_constraint_policy.hpp"
 
 #include "wlr_begin.hpp"
 #include "wlr/types/wlr_pointer_constraints_v1.h"
@@ -11882,21 +11883,19 @@ steamcompmgr_main(int argc, char **argv)
 
 			if ( pPaintFocus->GetNestedHints() && !g_bForceRelativeMouse )
 			{
-				const bool bImageEmpty =
-					( pPaintFocus->cursor && pPaintFocus->cursor->imageEmpty() ) &&
-					( !window_is_steam( pPaintFocus->inputFocusWindow ) );
-
-				const bool bHasPointerConstraint = pPaintFocus->cursor && pPaintFocus->cursor->IsConstrained();
-
 				uint32_t uAppId = pPaintFocus->inputFocusWindow
 					? pPaintFocus->inputFocusWindow->appID
 					: 0;
 
-				const bool bExcludedAppId = uAppId && gamescope::Algorithm::Contains( s_uRelativeMouseFilteredAppids, uAppId );
+				const gamescope::HostPointerRequest eRequest = gamescope::host_pointer_request( {
+					.bCursorImageEmpty = pPaintFocus->cursor && pPaintFocus->cursor->imageEmpty(),
+					.bSteamWindow = window_is_steam( pPaintFocus->inputFocusWindow ),
+					.bHasConstraint = pPaintFocus->cursor && pPaintFocus->cursor->IsConstrained(),
+					.bRelativeFilteredAppId = uAppId && gamescope::Algorithm::Contains( s_uRelativeMouseFilteredAppids, uAppId ),
+				} );
 
-				const bool bRelativeMouseMode = bImageEmpty && bHasPointerConstraint && !bExcludedAppId;
-
-				pPaintFocus->GetNestedHints()->SetRelativeMouseMode( bRelativeMouseMode );
+				pPaintFocus->GetNestedHints()->SetRelativeMouseMode( eRequest == gamescope::HostPointerRequest::Locked );
+				pPaintFocus->GetNestedHints()->SetPointerConfined( eRequest == gamescope::HostPointerRequest::Confined );
 			}
 
 			// HACK: Disable tearing if we have an overlay to avoid stutters right now
