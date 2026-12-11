@@ -653,6 +653,7 @@ namespace gamescope
         virtual void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info ) override;
         virtual bool ShouldPaintCursor( bool bForceRelative ) override;
         virtual void CursorMoved() override;
+        virtual void SetPointerConfined( bool bConfined ) override;
         virtual void SetRelativeMouseMode( bool bRelative ) override;
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
@@ -1139,6 +1140,7 @@ namespace gamescope
         bool HasRelativeMouseRequest() const { return m_pRequestedRelativeSurface != nullptr; }
         void UpdateRelativeMouseMode();
         void DestroyRelativeMouseMode();
+        void SetPointerConfined( wl_surface *pSurface, bool bConfined );
         void UpdateCursor();
 
         uint32_t GetGlobalFractionalScale() const { return m_uGlobalFractionalScale; }
@@ -1231,6 +1233,12 @@ namespace gamescope
                 DestroyRelativeMouseMode();
                 m_InputThread.SetRelativePointer( false );
             }
+
+            if ( pSurface && ( pSurface == m_pRequestedConfineSurface || pSurface == m_pConfinedSurface ) )
+            {
+                m_pRequestedConfineSurface = nullptr;
+                DestroyPointerConfine();
+            }
         }
 
         std::unique_lock<std::shared_mutex> LockInputDispatch() { return m_InputThread.LockDispatch(); }
@@ -1266,6 +1274,9 @@ namespace gamescope
 		void Wayland_LockedPointer_Locked( zwp_locked_pointer_v1 *pLockedPointer );
 		void Wayland_LockedPointer_Unlocked( zwp_locked_pointer_v1 *pLockedPointer );
 		static const zwp_locked_pointer_v1_listener s_LockedPointerListener;
+
+        void UpdatePointerConfine();
+        void DestroyPointerConfine();
 
         void Wayland_WPColorManager_SupportedIntent( wp_color_manager_v1 *pWPColorManager, uint32_t uRenderIntent );
         void Wayland_WPColorManager_SupportedFeature( wp_color_manager_v1 *pWPColorManager, uint32_t uFeature );
@@ -1371,6 +1382,9 @@ namespace gamescope
         std::atomic<wl_surface *> m_pLockedSurface = { nullptr };
         wl_surface *m_pRequestedRelativeSurface = nullptr;
         zwp_relative_pointer_v1 *m_pRelativePointer = nullptr;
+        wl_surface *m_pRequestedConfineSurface = nullptr;
+        zwp_confined_pointer_v1 *m_pConfinedPointer = nullptr;
+        wl_surface *m_pConfinedSurface = nullptr;
 
         bool m_bCanUseModifiers = false;
         std::unordered_map<uint32_t, std::vector<uint64_t>> m_FormatModifiers;
@@ -1963,6 +1977,10 @@ namespace gamescope
     void CWaylandConnector::CursorMoved()
     {
         m_pBackend->SyncHostCursor();
+    }
+    void CWaylandConnector::SetPointerConfined( bool bConfined )
+    {
+        m_pBackend->SetPointerConfined( GetToplevelSurface(), bConfined );
     }
     void CWaylandConnector::SetRelativeMouseMode( bool bRelative )
     {
@@ -2992,6 +3010,7 @@ namespace gamescope
 
     CWaylandBackend::~CWaylandBackend()
     {
+        DestroyPointerConfine();
         m_ReleaseSlots.clear();
         for ( const auto &[output, info] : m_pOutputs )
             ReleaseOutput( output );
@@ -3650,6 +3669,9 @@ namespace gamescope
 
 			if ( bRelative )
 			{
+				// The host allows one constraint per surface and seat.
+				DestroyPointerConfine();
+
 				std::lock_guard lock{ m_mutLockedPointer };
 				auto pConstraints = m_InputThread.QueueLaunder( m_pPointerConstraints );
 				m_pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( pConstraints.get(), m_pRequestedRelativeSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
@@ -3662,6 +3684,42 @@ namespace gamescope
 
             UpdateCursor();
         }
+
+        UpdatePointerConfine();
+    }
+
+    void CWaylandBackend::SetPointerConfined( wl_surface *pSurface, bool bConfined )
+    {
+        m_pRequestedConfineSurface = bConfined ? pSurface : nullptr;
+        UpdatePointerConfine();
+    }
+
+    void CWaylandBackend::UpdatePointerConfine()
+    {
+        // A requested lock takes the surface's one host constraint.
+        wl_surface *pSurface = m_pPointer && !m_pRequestedRelativeSurface ? m_pRequestedConfineSurface : nullptr;
+        if ( pSurface == m_pConfinedSurface )
+            return;
+
+        DestroyPointerConfine();
+
+        if ( pSurface )
+        {
+            auto pConstraints = m_InputThread.QueueLaunder( m_pPointerConstraints );
+            m_pConfinedPointer = zwp_pointer_constraints_v1_confine_pointer( pConstraints.get(), pSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
+            m_pConfinedSurface = pSurface;
+        }
+    }
+
+    void CWaylandBackend::DestroyPointerConfine()
+    {
+        if ( m_pConfinedPointer )
+        {
+            zwp_confined_pointer_v1_destroy( m_pConfinedPointer );
+            m_pConfinedPointer = nullptr;
+        }
+
+        m_pConfinedSurface = nullptr;
     }
 
     void CWaylandBackend::UpdateCursor()
@@ -3919,6 +3977,7 @@ namespace gamescope
             {
                 m_pCursorPlane = nullptr;
                 DestroyRelativeMouseMode();
+                DestroyPointerConfine();
                 wl_pointer_release( m_pPointer );
                 m_pPointer = nullptr;
                 m_uPointerEnterSerial = 0;
