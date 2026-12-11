@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 
 #include <pixman.h>
 
@@ -95,5 +96,33 @@ static inline bool apply_confine_constraint( bool locked, const pixman_region32_
 		return false;
 
 	return true;
+}
+
+struct ConstraintCandidate
+{
+	bool bOnFocusSurface; // the constraint names the keyboard-focus surface
+	bool bSameClient;     // its surface belongs to the same Wayland client as the focus surface
+	bool bConfined;       // WLR_POINTER_CONSTRAINT_V1_CONFINED
+};
+
+// Index of the candidate that applies to the focus surface, or -1.
+static inline int pick_constraint_for_focus( std::span<const ConstraintCandidate> candidates, bool bFocusIsX11 )
+{
+	for ( size_t i = 0; i < candidates.size(); i++ )
+	{
+		if ( candidates[i].bOnFocusSurface )
+			return (int)i;
+	}
+
+	if ( !bFocusIsX11 )
+		return -1;
+
+	for ( size_t i = 0; i < candidates.size(); i++ )
+	{
+		if ( candidates[i].bSameClient && candidates[i].bConfined )
+			return (int)i;
+	}
+
+	return -1;
 }
 }
