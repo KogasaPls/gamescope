@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace
 {
@@ -204,4 +205,18 @@ TEST_CASE( "wlserver cursor confinement motion", "[wlserver][cursor]" )
 		REQUIRE( dx == 0.0 );
 		REQUIRE( dy == 0.0 );
 	}
+}
+
+TEST_CASE( "wlserver cursor constraint selection", "[wlserver][cursor]" )
+{
+	using C = gamescope::wlserver_cursor::ConstraintCandidate;
+	using gamescope::wlserver_cursor::pick_constraint_for_focus;
+	CHECK( pick_constraint_for_focus( std::vector<C>{}, true ) == -1 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, true, true } }, true ) == 0 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, true, true }, { true, true, false } }, true ) == 1 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, true, false } }, true ) == -1 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, false, true } }, true ) == -1 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, true, true } }, false ) == -1 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { true, true, true } }, false ) == 0 );
+	CHECK( pick_constraint_for_focus( std::vector<C>{ { false, true, false }, { false, true, true } }, true ) == 1 );
 }
