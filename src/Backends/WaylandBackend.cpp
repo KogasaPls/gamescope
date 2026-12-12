@@ -772,22 +772,24 @@ namespace gamescope
                 DropBuffer();
         }
 
-        bool Attach( wp_linux_drm_syncobj_surface_v1 *pSurface, CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wp_linux_drm_syncobj_manager_v1 *pManager )
+        bool Attach( wp_linux_drm_syncobj_surface_v1 *pSurface, CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer,
+                     wp_linux_drm_syncobj_manager_v1 *pManager, wp_linux_drm_syncobj_timeline_v1 *pCachedAcquire )
         {
             // The previous release (or initial point 1) is already signalled.
             // Only images with proven producer completion can use it as acquire.
-            // A child surface may still be rendering. Forward its acquire
-            // timeline without holding up the compositor thread.
+            // A guest or local composite can still be rendering. Its timeline
+            // must cover this frame. The local one is imported once per backend.
             auto *pAcquire = m_pHostTimeline;
             uint64_t acquire = m_ulPoint;
             if ( layer.acquirePoint )
             {
-                pAcquire = wp_linux_drm_syncobj_manager_v1_import_timeline( pManager, layer.acquirePoint->GetTimeline()->GetSyncobjFd() );
+                pAcquire = pCachedAcquire ? pCachedAcquire :
+                    wp_linux_drm_syncobj_manager_v1_import_timeline( pManager, layer.acquirePoint->GetTimeline()->GetSyncobjFd() );
                 if ( !pAcquire )
                     return false;
                 acquire = layer.acquirePoint->GetPoint();
             }
-            defer( if ( pAcquire != m_pHostTimeline ) wp_linux_drm_syncobj_timeline_v1_destroy( pAcquire ) );
+            defer( if ( pAcquire != m_pHostTimeline && pAcquire != pCachedAcquire ) wp_linux_drm_syncobj_timeline_v1_destroy( pAcquire ) );
             const uint64_t next = m_ulPoint + 1;
             if ( drmSyncobjEventfd( CTimeline::GetDrmRenderFD(), m_uHandle, next, m_nEvent, 0 ) != 0 )
                 return false;
@@ -1175,6 +1177,12 @@ namespace gamescope
         void OnFbAcquired( CWaylandFb *pFb ) { m_HostHeldFbs.push_back( pFb ); }
         void OnFbReleased( CWaylandFb *pFb ) { std::erase( m_HostHeldFbs, pFb ); }
         void ReleaseHostHeldFbs();
+        std::unique_ptr<CVulkanCmdBuffer> PrepareComposite();
+        void FinishComposite()
+        {
+            if ( m_ulCompositeSequence )
+                vulkan_wait( std::exchange( m_ulCompositeSequence, 0 ), true );
+        }
         wl_buffer *ImportHostBuffer( wlr_dmabuf_attributes *pDmaBuf );
         bool SetSyncPoints( CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wl_surface *pSurface, wp_linux_drm_syncobj_surface_v1 *&pSyncSurface );
 
@@ -1291,6 +1299,10 @@ namespace gamescope
         OwningRc<CVulkanTexture> m_pBlackTexture;
         wp_linux_drm_syncobj_manager_v1 *m_pSyncManager = nullptr;
         bool m_bSyncFailed = false;
+        bool m_bCompositeSyncFailed = false;
+        std::shared_ptr<CAcquireTimelinePoint> m_pCompositeAcquire;
+        wp_linux_drm_syncobj_timeline_v1 *m_pHostCompositeTimeline = nullptr;
+        uint64_t m_ulCompositeSequence = 0;
         std::vector<std::unique_ptr<CWaylandReleaseSlot>> m_ReleaseSlots;
         std::vector<CWaylandFb *> m_HostHeldFbs;
         wp_presentation *m_pPresentation = nullptr;
@@ -1766,7 +1778,10 @@ namespace gamescope
                 if ( !vulkan_output_ring_rotate_to_free_slot() && cv_wayland_output_ring_backpressure )
                     return -EAGAIN;
 
-                std::optional oCompositeResult = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false );
+                auto command = m_pBackend->PrepareComposite();
+                const bool forwardAcquire = command != nullptr;
+                std::optional oCompositeResult = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false,
+                                                                   nullptr, true, std::move( command ) );
 
                 if ( !oCompositeResult )
                 {
@@ -1774,15 +1789,21 @@ namespace gamescope
                     return -EINVAL;
                 }
 
-                vulkan_wait( *oCompositeResult, true );
-
                 FrameInfo_t::Layer_t compositeLayer{};
+                if ( forwardAcquire )
+                {
+                    m_pBackend->m_ulCompositeSequence = *oCompositeResult;
+                    compositeLayer.acquirePoint = m_pBackend->m_pCompositeAcquire;
+                }
+                else
+                {
+                    vulkan_wait( *oCompositeResult, true );
+                    compositeLayer.contentsReady = true;
+                }
                 compositeLayer.scale.x = 1.0;
                 compositeLayer.scale.y = 1.0;
                 compositeLayer.opacity = 1.0;
                 compositeLayer.zpos = g_zposBase;
-                compositeLayer.contentsReady = true;
-
                 compositeLayer.tex = vulkan_get_last_output_image( false, false );
                 compositeLayer.applyColorMgmt = false;
 
@@ -1834,6 +1855,9 @@ namespace gamescope
         }
 
         wl_display_flush( m_pBackend->GetDisplay() );
+        // Let the host queue the frame during the draw. Retire the same
+        // submission before measuring draw time or reusing any resources.
+        m_pBackend->FinishComposite();
         if ( previousContentPlane != m_uContentPlane )
             m_Planes[m_uContentPlane].ApplyPreferredColor();
 
@@ -2293,7 +2317,12 @@ namespace gamescope
                 // Includes the single-pixel black backing, which is not a DMA-BUF.
                 if ( m_pSyncSurface )
                     wp_linux_drm_syncobj_surface_v1_destroy( std::exchange( m_pSyncSurface, nullptr ) );
-                if ( pLayer && pLayer->acquirePoint )
+                if ( pLayer && pLayer->acquirePoint && pLayer->acquirePoint == m_pBackend->m_pCompositeAcquire )
+                {
+                    // Finish drawing before falling back to an implicit attachment.
+                    m_pBackend->FinishComposite();
+                }
+                else if ( pLayer && pLayer->acquirePoint )
                 {
                     // Local setup failed mid-frame. Keep displaying the previous
                     // buffer until the next repaint composites with the real fence.
@@ -3006,6 +3035,8 @@ namespace gamescope
             ReleaseOutput( output );
         if ( m_pRegistry )
             wl_registry_destroy( m_pRegistry );
+        if ( m_pHostCompositeTimeline )
+            wp_linux_drm_syncobj_timeline_v1_destroy( m_pHostCompositeTimeline );
         if ( m_pSyncManager )
             wp_linux_drm_syncobj_manager_v1_destroy( m_pSyncManager );
         m_Selection.Shutdown();
@@ -3302,6 +3333,36 @@ namespace gamescope
         return std::make_shared<BackendBlob>( data );
     }
 
+    std::unique_ptr<CVulkanCmdBuffer> CWaylandBackend::PrepareComposite()
+    {
+        // All connectors present on the compositor thread. The previous
+        // point was marshalled by value and retired before Present returned.
+        assert( !m_ulCompositeSequence );
+        if ( !cv_wayland_explicit_sync || !m_pSyncManager || m_bSyncFailed || m_bCompositeSyncFailed )
+            return nullptr;
+
+        if ( !m_pCompositeAcquire )
+        {
+            auto timeline = g_device.supportsTimelineExport() ? CTimeline::Create() : nullptr;
+            if ( timeline && timeline->IsValid() )
+                m_pHostCompositeTimeline = wp_linux_drm_syncobj_manager_v1_import_timeline( m_pSyncManager, timeline->GetSyncobjFd() );
+            if ( !m_pHostCompositeTimeline )
+            {
+                m_bCompositeSyncFailed = true;
+                return nullptr;
+            }
+            m_pCompositeAcquire = std::make_shared<CAcquireTimelinePoint>( std::move( timeline ), 0 );
+        }
+
+        auto command = g_device.commandBuffer();
+        if ( command )
+        {
+            m_pCompositeAcquire->SetPoint( m_pCompositeAcquire->GetPoint() + 1 );
+            command->AddSignal( m_pCompositeAcquire->GetTimeline()->ToVkSemaphore(), m_pCompositeAcquire->GetPoint() );
+        }
+        return command;
+    }
+
     bool CWaylandBackend::SetSyncPoints( CWaylandFb *pFb, const FrameInfo_t::Layer_t &layer, wl_surface *pSurface, wp_linux_drm_syncobj_surface_v1 *&pSyncSurface )
     {
         if ( !cv_wayland_explicit_sync || !pFb->m_pExplicitBuffer || m_bSyncFailed )
@@ -3317,7 +3378,8 @@ namespace gamescope
         {
             if ( !pSyncSurface )
                 pSyncSurface = wp_linux_drm_syncobj_manager_v1_get_surface( m_pSyncManager, pSurface );
-            if ( pSyncSurface && (*it)->Attach( pSyncSurface, pFb, layer, m_pSyncManager ) )
+            auto *cached = layer.acquirePoint == m_pCompositeAcquire ? m_pHostCompositeTimeline : nullptr;
+            if ( pSyncSurface && (*it)->Attach( pSyncSurface, pFb, layer, m_pSyncManager, cached ) )
                 return true;
         }
         xdg_log.errorf( "Host syncobj setup failed, using implicit sync for subsequent attachments" );
