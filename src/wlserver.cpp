@@ -63,6 +63,7 @@
 
 #include "wlserver.hpp"
 #include "wlserver_cursor_helpers.hpp"
+#include "child_frame_callback.hpp"
 #include "dmabuf_feedback_helpers.hpp"
 #include "hdmi.h"
 #include "main.hpp"
@@ -271,16 +272,45 @@ static void handle_child_unmap( struct wl_listener *listener, void * )
 	damage_child_root( info->wlr );
 }
 
+// Keep the last image and its sync points intact. Commits carrying
+// presentation state still need the usual feedback and retirement path.
+static wlr_surface *child_frame_callback_root( wlserver_wl_surface_info *surface )
+{
+	auto *child = surface->wlr;
+	if ( surface->x11_surface || surface->xdg_surface || surface->oCurrentPresentMode ||
+	     !surface->gamescope_swapchains.empty() || surface->swapchain_feedback ||
+	     !surface->childPresentation.expired() || surface->feedbackByCommit.contains( child->current.seq ) )
+		return nullptr;
+
+	auto *sub = wlr_subsurface_try_from_wlr_surface( child );
+	if ( !sub )
+		return nullptr;
+
+	auto *root = surface_tree_root( child );
+	return root && gamescope::IsChildFrameCallback( *sub, root ) ? root : nullptr;
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	auto *surface = get_wl_surface_info( wlr_surface );
 	std::unique_ptr<wlserver_buffer_sync> attachment{ std::exchange( surface->appliedSync, nullptr ) };
 	const bool attached = wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER;
+	auto *callbackRoot = !attached && !attachment ? child_frame_callback_root( surface ) : nullptr;
+	wlr_surface->current.committed = 0;
+	if ( callbackRoot )
+	{
+		wlserver.non_toplevel_commit_queue.push_back( {
+			.root = wlserver_surface_get_ref( callbackRoot ), .callbackOnly = true } );
+		// The next pacing pass drains this queue before sending XDG
+		// callbacks. Xwayland windows are checked earlier in that pass.
+		if ( auto *info = get_wl_surface_info( callbackRoot ); !info || !info->xdg_surface )
+			nudge_steamcompmgr();
+		return;
+	}
 	if ( attached )
 	{
 		surface->pLastAcquirePoint = attachment ? attachment->acquire : nullptr;
 		surface->lastReleasePoint = attachment ? attachment->release : nullptr;
 	}
-	wlr_surface->current.committed = 0;
 
 	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
 	wlserver_xdg_surface_info *wlserver_xdg_surface_info = get_wl_surface_info(wlr_surface)->xdg_surface;
