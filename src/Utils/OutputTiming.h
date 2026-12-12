@@ -23,6 +23,13 @@ namespace gamescope
         bool timer = false;
         bool IsVBlank() const { return timer || canFlip; }
 
+        // After the window limiter unlocks, a callback with no new image
+        // still needs a clock. VRR can otherwise flip on every client wake.
+        bool IsChildCallbackPass( bool limited ) const
+        {
+            return timer || ( canFlip && limited && limitedCycle > cycle );
+        }
+
         PresentEstimate LatchEstimate( uint64_t now, uint64_t scheduled, bool timedPaint ) const
         {
             return LatchPresentEstimate( scheduled, timedPaint, now, tearing, grid );

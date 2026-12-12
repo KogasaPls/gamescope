@@ -62,6 +62,7 @@
 
 #include "wlserver.hpp"
 #include "wlserver_cursor_helpers.hpp"
+#include "child_frame_callback.hpp"
 #include "dmabuf_feedback_helpers.hpp"
 #include "hdmi.h"
 #include "main.hpp"
@@ -252,9 +253,10 @@ static void wlserver_xdg_commit( ResListEntry_t entry )
 static void queue_child_commit( NonToplevelCommit_t entry )
 {
 	assert( wlserver_is_command_thread() );
-	wlserver.non_toplevel_commit_queue.push_back( std::move( entry ) );
+	const auto &queued = wlserver.non_toplevel_commit_queue.emplace_back( std::move( entry ) );
 	wlserver.surface_commits_pending = true;
-	nudge_steamcompmgr();
+	if ( !queued.callbackOnly )
+		nudge_steamcompmgr();
 }
 
 static void wlserver_place_layer_surface( wlserver_xdg_surface_info *pInfo )
@@ -324,6 +326,24 @@ static void handle_child_unmap( struct wl_listener *listener, void * )
 	damage_child_root( info->wlr );
 }
 
+// Keep the last image and its sync points intact. Commits carrying
+// presentation state still need the usual feedback and retirement path.
+static wlr_surface *child_frame_callback_root( wlserver_wl_surface_info *surface )
+{
+	auto *child = surface->wlr;
+	if ( surface->x11_surface || surface->xdg_surface || surface->oCurrentPresentMode ||
+	     !surface->gamescope_swapchains.empty() || surface->swapchain_feedback ||
+	     !surface->childPresentation.expired() || surface->feedbackByCommit.contains( child->current.seq ) )
+		return nullptr;
+
+	auto *sub = wlr_subsurface_try_from_wlr_surface( child );
+	if ( !sub )
+		return nullptr;
+
+	auto *root = surface_tree_root( child );
+	return root && gamescope::IsChildFrameCallback( *sub, root ) ? root : nullptr;
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	assert( wlserver_is_command_thread() );
 	if ( g_bShutdownWLServer )
@@ -332,12 +352,20 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	auto *surface = get_wl_surface_info( wlr_surface );
 	std::unique_ptr<wlserver_buffer_sync> attachment{ std::exchange( surface->appliedSync, nullptr ) };
 	const bool attached = wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER;
+	auto *callbackRoot = !attached && !attachment ? child_frame_callback_root( surface ) : nullptr;
+	wlr_surface->current.committed = 0;
+	if ( callbackRoot )
+	{
+		// Both Xwayland and XDG flush callbacks after the next pacing
+		// pass collects child commits. No image needs an earlier wake.
+		queue_child_commit( { .root = wlserver_surface_get_ref( callbackRoot ), .callbackOnly = true } );
+		return;
+	}
 	if ( attached )
 	{
 		surface->pLastAcquirePoint = attachment ? attachment->acquire : nullptr;
 		surface->lastReleasePoint = attachment ? attachment->release : nullptr;
 	}
-	wlr_surface->current.committed = 0;
 
 	wlserver_x11_surface_info *wlserver_x11_surface_info = surface->x11_surface;
 	wlserver_xdg_surface_info *wlserver_xdg_surface_info = surface->xdg_surface;

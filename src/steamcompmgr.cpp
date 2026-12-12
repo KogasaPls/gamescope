@@ -8097,8 +8097,13 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 
 	const auto &timing = window_timing( w );
 	wlr_surface *current_surface = w->current_surface();
-	if ( timing.IsVBlank() && current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
+	if ( timing.IsVBlank() && current_surface && w->unlockedForFrameCallback )
 	{
+		const bool childReady = w->pendingChildFrameCallback &&
+			timing.IsChildCallbackPass( steamcompmgr_window_should_limit_fps( w ) );
+		if ( !w->receivedDoneCommit && !childReady )
+			return;
+
 		// TODO: Look into making this _RAW
 		// wlroots, seems to just use normal MONOTONIC
 		// all over so this may be problematic to just change.
@@ -8107,6 +8112,7 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 
 		w->unlockedForFrameCallback = false;
 		w->receivedDoneCommit = false;
+		w->pendingChildFrameCallback = false;
 
 		// Step from the schedule a pass met, so wakeup latency does not accumulate into the limited rate.
 		const uint64_t ulNow = timespec_to_nanos( now );
@@ -10154,6 +10160,11 @@ static void collect_child_commits( std::vector<NonToplevelCommit_t> &queue )
 	{
 		if ( auto *win = surface_tree_window( entry.root ) )
 		{
+			if ( entry.callbackOnly )
+			{
+				win->pendingChildFrameCallback = true;
+				continue;
+			}
 			win->receivedDoneCommit = true;
 			win->childCommitCount++;
 			for ( auto &[key, focus] : g_VirtualConnectorFocuses )
