@@ -11563,48 +11563,40 @@ steamcompmgr_main(int argc, char **argv)
 			g_bOutputHDREnabled = bOutputHDRActive;
 		}
 
-		// Pick our width/height for this potential frame, regardless of how it might change later
-		// At some point we might even add proper locking so we get real updates atomically instead
-		// of whatever jumble of races the below might cause over a couple of frames
+		// Latch the values we compare, including when only the refresh changes.
+		const uint32_t uOutputWidth = g_nOutputWidth;
+		const uint32_t uOutputHeight = g_nOutputHeight;
+		const uint32_t uOutputRotation = g_uOutputRotation;
+		const int nOutputRefresh = g_nOutputRefresh;
 		static uint32_t currentOutputRingDepth = 0;
 		const uint32_t uOutputRingDepth = GetBackend()->GetOutputRingDepth();
-		const bool bRingDepthChanged = currentOutputRingDepth != uOutputRingDepth;
-
+		const bool bSwapchain = GetBackend()->UsesVulkanSwapchain();
 		const bool bHDROutputChanged = currentHDROutput != g_bOutputHDREnabled;
-
-		// The HDR flag only feeds the swapchain format; the output images on
-		// every other backend do not depend on it.
+		const bool bGeometryChanged =
+			currentOutputWidth != uOutputWidth || currentOutputHeight != uOutputHeight ||
+			currentOutputRotation != uOutputRotation;
 		const bool bReconfigureOutput =
-			currentOutputWidth != g_nOutputWidth ||
-			 currentOutputHeight != g_nOutputHeight ||
-			 currentOutputRefresh != g_nOutputRefresh ||
-			 currentOutputRotation != g_uOutputRotation ||
-			 ( bHDROutputChanged && GetBackend()->UsesVulkanSwapchain() ) ||
-			 currentHDRCapable != bOutputHDRCapable ||
-			 currentHDROffer != bOfferHDR;
+			bGeometryChanged || currentOutputRefresh != nOutputRefresh ||
+			( bHDROutputChanged && bSwapchain ) ||
+			currentHDRCapable != bOutputHDRCapable || currentHDROffer != bOfferHDR;
 
 		if ( bReconfigureOutput || bHDROutputChanged )
 		{
 			if ( bReconfigureOutput && g_nXWaylandCount > 1 )
 			{
-				g_nNestedHeight = ( g_nNestedWidth * g_nOutputHeight ) / g_nOutputWidth;
+				g_nNestedHeight = ( g_nNestedWidth * uOutputHeight ) / uOutputWidth;
 				wlserver_lock();
 				// Update only Steam, the root ctx, with the new output size for now
-				wlserver_set_xwayland_server_mode( 0, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh );
+				wlserver_set_xwayland_server_mode( 0, uOutputWidth, uOutputHeight, nOutputRefresh );
 				wlserver_unlock();
 			}
 
-			// XXX(JoshA): Remake this. It sucks.
-			if ( bReconfigureOutput && GetBackend()->UsesVulkanSwapchain() )
+			if ( bReconfigureOutput && bSwapchain )
 			{
 				vulkan_remake_swapchain();
 
 				while ( !acquire_next_image() )
 					vulkan_remake_swapchain();
-			}
-			else if ( bReconfigureOutput )
-			{
-				vulkan_remake_output_images();
 			}
 
 			// A transfer-function flip alone queues no frame on DRM/Wayland;
@@ -11630,10 +11622,10 @@ steamcompmgr_main(int argc, char **argv)
 				}
 			}
 
-			currentOutputWidth = g_nOutputWidth;
-			currentOutputHeight = g_nOutputHeight;
-			currentOutputRefresh = g_nOutputRefresh;
-			currentOutputRotation = g_uOutputRotation;
+			currentOutputWidth = uOutputWidth;
+			currentOutputHeight = uOutputHeight;
+			currentOutputRefresh = nOutputRefresh;
+			currentOutputRotation = uOutputRotation;
 			currentHDROutput = g_bOutputHDREnabled;
 			currentHDRCapable = bOutputHDRCapable;
 			currentHDROffer = bOfferHDR;
@@ -11643,9 +11635,11 @@ steamcompmgr_main(int argc, char **argv)
 #endif
 		}
 
-		if ( bRingDepthChanged )
+		// Shared output images use the backend's fixed formats. A refresh
+		// change alone needs no device wait or new image and capture pools.
+		if ( bGeometryChanged || currentOutputRingDepth != uOutputRingDepth )
 		{
-			if ( !bReconfigureOutput && !GetBackend()->UsesVulkanSwapchain() )
+			if ( !bSwapchain )
 			{
 				vulkan_remake_output_images();
 				hasRepaint = true;
