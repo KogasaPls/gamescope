@@ -63,6 +63,7 @@ struct NonToplevelCommit_t
 	struct wlr_buffer *buf = nullptr;
 	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
 	std::shared_ptr<wlserver_child_presentation> presentation;
+	bool callbackOnly = false;
 };
 
 // One wlroots pending-state lock per future-dated child commit.
