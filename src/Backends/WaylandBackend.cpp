@@ -2,6 +2,7 @@
 #include "Utils/PresentTiming.h"
 #include "backend.h"
 #include "wayland_scale_helpers.hpp"
+#include "wayland_plane_state.hpp"
 #include "rendervulkan.hpp"
 #include "wlserver.hpp"
 #include "vblankmanager.hpp"
@@ -149,25 +150,6 @@ namespace gamescope
     class CWaylandPlane;
     class CWaylandBackend;
     class CWaylandFb;
-
-    struct WaylandPlaneState
-    {
-        wl_buffer *pBuffer;
-        int32_t nDestX;
-        int32_t nDestY;
-        int32_t nOutputX;
-        int32_t nOutputY;
-        double flSrcX;
-        double flSrcY;
-        double flSrcWidth;
-        double flSrcHeight;
-        int32_t nDstWidth;
-        int32_t nDstHeight;
-        GamescopeAppTextureColorspace eColorspace;
-        std::shared_ptr<gamescope::BackendBlob> pHDRMetadata;
-        bool bOpaque;
-        uint32_t uFractionalScale;
-    };
 
     gamescope::ConVar<bool> cv_track_app_size_debug( "track_app_size_debug", false, "Log --track-app-size viewport changes." );
 
@@ -365,7 +347,7 @@ namespace gamescope
         NestedPlaneGeometry GetContentGeometry() const;
         bool IsOnOutput() const { return !m_pOutputs.empty(); }
         void ForgetOutput( wl_output *pOutput ) { std::erase( m_pOutputs, pOutput ); }
-        bool UsesExplicitSync() const { return m_pSyncSurface && m_bHasAttachedBuffer; }
+        bool UsesExplicitSync() const { return m_pSyncSurface && m_oCurrentPlaneState; }
         wl_surface *GetSurface() const { return m_pSurface; }
         libdecor_frame *GetFrame() const { return m_pFrame; }
         libdecor_window_state GetWindowState() const { return m_eWindowState; }
@@ -469,7 +451,7 @@ namespace gamescope
         bool m_bNeedsDecorCommit = false;
         bool m_bUnmappedAwaitingConfigure = false;
         bool m_bToplevelStateReset = false;
-        bool m_bHasAttachedBuffer = false;
+        bool m_bCommitPending = false;
         uint32_t m_uFractionalScale = 120;
         bool m_bHasRecievedScale = false;
 
@@ -2132,6 +2114,7 @@ namespace gamescope
         m_pOutputs.clear();
         m_bNeedsDecorCommit = false;
         m_oCurrentPlaneState = std::nullopt;
+        m_bCommitPending = false;
 
         if ( m_pFrame )
             libdecor_frame_unref( m_pFrame ); // Ew.
@@ -2302,6 +2285,12 @@ namespace gamescope
                 .uFractionalScale = GetScale(),
             };
         }
+
+        // A retry still commits the previous image for presentation feedback.
+        const auto update = PlanPlaneUpdate( m_pSubsurface != nullptr, m_oCurrentPlaneState, oState );
+        m_bCommitPending = update != PlaneUpdate::Skip;
+        if ( !m_bCommitPending )
+            return Attachment::Skipped;
 
         if ( oState )
         {
@@ -2503,50 +2492,49 @@ namespace gamescope
                 }
             }
 
-            // Fraction with denominator of 120 per. spec
-            const uint32_t uScale = oState->uFractionalScale;
-
-            // The extent is the difference of the rounded edges, not the rounded
-            // difference: wl_fixed rounds halves away from zero, so rounding
-            // origin and extent apart can put their sum a 256th of a pixel past
-            // the buffer, which the host rejects as a protocol error.
-            const wl_fixed_t nSrcX = wl_fixed_from_double( oState->flSrcX );
-            const wl_fixed_t nSrcY = wl_fixed_from_double( oState->flSrcY );
-            wp_viewport_set_source(
-                m_pViewport,
-                nSrcX,
-                nSrcY,
-                wl_fixed_from_double( oState->flSrcX + oState->flSrcWidth ) - nSrcX,
-                wl_fixed_from_double( oState->flSrcY + oState->flSrcHeight ) - nSrcY );
-            wp_viewport_set_destination(
-                m_pViewport,
-                WaylandScaleToLogical( oState->nDstWidth, uScale ),
-                WaylandScaleToLogical( oState->nDstHeight, uScale ) );
-
-            if ( m_pSubsurface )
+            if ( update == PlaneUpdate::SetLayout )
             {
-                wl_subsurface_set_position(
-                    m_pSubsurface,
-                    WaylandScalePositionToLogical( oState->nDestX, uScale ),
-                    WaylandScalePositionToLogical( oState->nDestY, uScale ) );
+                const uint32_t uScale = oState->uFractionalScale;
+
+                // The extent is the difference of the rounded edges, not the rounded
+                // difference: wl_fixed rounds halves away from zero, so rounding
+                // origin and extent apart can put their sum a 256th of a pixel past
+                // the buffer, which the host rejects as a protocol error.
+                const wl_fixed_t nSrcX = wl_fixed_from_double( oState->flSrcX );
+                const wl_fixed_t nSrcY = wl_fixed_from_double( oState->flSrcY );
+                wp_viewport_set_source(
+                    m_pViewport,
+                    nSrcX,
+                    nSrcY,
+                    wl_fixed_from_double( oState->flSrcX + oState->flSrcWidth ) - nSrcX,
+                    wl_fixed_from_double( oState->flSrcY + oState->flSrcHeight ) - nSrcY );
+                wp_viewport_set_destination(
+                    m_pViewport,
+                    WaylandScaleToLogical( oState->nDstWidth, uScale ),
+                    WaylandScaleToLogical( oState->nDstHeight, uScale ) );
+
+                if ( m_pSubsurface )
+                {
+                    wl_subsurface_set_position(
+                        m_pSubsurface,
+                        WaylandScalePositionToLogical( oState->nDestX, uScale ),
+                        WaylandScalePositionToLogical( oState->nDestY, uScale ) );
+                }
+                wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
+                wl_surface_set_buffer_scale( m_pSurface, 1 );
             }
 
-            m_bHasAttachedBuffer = true;
             wl_surface_attach( m_pSurface, pBuffer, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
-            wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
-            wl_surface_set_buffer_scale( m_pSurface, 1 );
         }
         else
         {
             // Attaching NULL only unmaps (and so requires a new configure) if a buffer was mapped.
-            if ( m_pFrame && m_bHasAttachedBuffer )
+            if ( m_pFrame && m_oCurrentPlaneState )
             {
                 m_bUnmappedAwaitingConfigure = true;
                 m_bToplevelStateReset = true;
             }
-
-            m_bHasAttachedBuffer = false;
 
             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
@@ -2570,6 +2558,9 @@ namespace gamescope
 
     void CWaylandPlane::Commit()
     {
+        if ( !std::exchange( m_bCommitPending, false ) )
+            return;
+
         if ( m_bNeedsDecorCommit )
         {
             CommitLibDecor( nullptr );
