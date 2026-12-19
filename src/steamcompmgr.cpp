@@ -8651,6 +8651,8 @@ void logind_sleep_stop();
 static void
 steamcompmgr_exit(void)
 {
+	// Guest requests and physical input can still call the backend.
+	wlserver_shutdown();
 	g_ImageWaiter.Shutdown();
 
 #if HAVE_SYSTEMD
@@ -8699,9 +8701,7 @@ steamcompmgr_exit(void)
 
 	vulkan_present_wait_shutdown();
 
-    gamescope::IBackend::Set( nullptr );
-
-    wlserver_shutdown();
+	gamescope::IBackend::Set( nullptr );
 }
 
 [[noreturn]] static int
