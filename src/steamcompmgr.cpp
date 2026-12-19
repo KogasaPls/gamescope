@@ -8666,6 +8666,10 @@ steamcompmgr_exit(void)
 				w->commit_queue.clear();
 		}
 	}
+	// Release client images while the backend is still alive. The server
+	// retains the windows for the lifetime of their listeners.
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+		win->commit_queue.clear();
 	g_steamcompmgr_xdg_wins.clear();
 
 	for ( auto &lut : g_ColorMgmtLuts ) lut.shutdown();
