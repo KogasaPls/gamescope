@@ -80,6 +80,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <latch>
 #include <list>
 #include <set>
 
@@ -3115,6 +3116,7 @@ bool wlserver_init( void ) {
 extern std::mutex g_SteamCompMgrXWaylandServerMutex;
 
 static lilypad::Waiter<> s_WaylandWaiter;
+static std::latch s_DispatchStopped{ 1 };
 
 void wlserver_run(void)
 {
@@ -3136,8 +3138,12 @@ void wlserver_run(void)
 			GetBackend()->NotifyPhysicalInput( gamescope::InputType::Mouse );
 	}
 
-	wlserver.bWaylandServerRunning = false;
-	wlserver.bWaylandServerRunning.notify_all();
+	g_bShutdownWLServer = true;
+#if HAVE_LIBEIS
+	// The waiter uses a raw server pointer and can queue more input.
+	// Join it before draining commands and releasing the server.
+	g_LibEisWaiter.Shutdown();
+#endif
 
 	wlserver_emit_and_wait( []
 	{
@@ -3169,8 +3175,14 @@ void wlserver_run(void)
 	g_InputServer = nullptr;
 #endif
 
-	// Released when steamcompmgr closes.
+	// steamcompmgr owns this mutex until backend teardown completes.
+	// Stop guest dispatch first, leaving the command thread available
+	// for final releases and the startup signal visible to SDL.
+	s_DispatchStopped.count_down();
 	std::unique_lock<std::mutex> xwayland_server_guard(g_SteamCompMgrXWaylandServerMutex);
+	wlserver.bWaylandServerRunning = false;
+	wlserver.bWaylandServerRunning.notify_all();
+
 	wlserver_emit_and_wait( []
 	{
 		// We need to shutdown Xwayland before disconnecting all clients, otherwise
@@ -3205,10 +3217,13 @@ void wlserver_run(void)
 	} );
 }
 
+// Called by steamcompmgr before releasing the backend. Waits for
+// guest dispatch to stop while the command thread remains available.
 void wlserver_shutdown()
 {
 	g_bShutdownWLServer = true;
 	s_WaylandWaiter.Nudge();
+	s_DispatchStopped.wait();
 }
 
 void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
