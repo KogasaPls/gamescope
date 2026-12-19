@@ -715,19 +715,12 @@ static void xdg_toplevel_remove_listeners( wlserver_xdg_surface_info *info )
 
 	wl_list_remove( &info->request_maximize.link );
 	wl_list_remove( &info->request_fullscreen.link );
+	wl_list_remove( &info->toplevel_destroy.link );
 	info->bToplevelListeners = false;
 }
 
 static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *info )
 {
-	{
-		std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
-		std::erase_if( wlserver.xdg_wins,
-			[=]( auto win ) { return win.get() == info->win; } );
-	}
-	wlserver.xdg_dirty = true;
-	info->win = nullptr;
-
 	info->xdg_surface = nullptr;
 	info->main_surface = nullptr;
 	info->layer_surface = nullptr;
@@ -737,6 +730,13 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 	wl_list_remove( &info->unmap.link );
 	wl_list_remove( &info->destroy.link );
 	xdg_toplevel_remove_listeners( info );
+
+	// The listeners live in the window. Before the first compositor pass
+	// the server can be its only owner, so erase it last.
+	auto *window = std::exchange( info->win, nullptr );
+	std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
+	std::erase_if( wlserver.xdg_wins, [window]( const auto &win ) { return win.get() == window; } );
+	wlserver.xdg_dirty = true;
 }
 
 static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
@@ -2359,7 +2359,6 @@ static void xdg_toplevel_destroy( struct wl_listener *listener, void *data )
 	wlserver_xdg_surface_info *info = wl_container_of( listener, info, toplevel_destroy );
 
 	xdg_toplevel_remove_listeners( info );
-	wl_list_remove( &info->toplevel_destroy.link );
 }
 
 static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
@@ -3144,7 +3143,11 @@ void wlserver_run(void)
 		{
 			std::unique_lock lock3(wlserver.xdg_commit_lock);
 			for ( auto &entry : wlserver.xdg_commit_queue )
+			{
 				wlserver_present_timing_discard( entry.present_timing );
+				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+				wlr_buffer_unlock( entry.buf );
+			}
 			wlserver.xdg_commit_queue.clear();
 		}
 
@@ -3159,10 +3162,7 @@ void wlserver_run(void)
 			wlserver.non_toplevel_commit_queue.clear();
 		}
 
-		{
-			std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
-			wlserver.xdg_wins.clear();
-		}
+		// Keep xdg_wins alive until client destruction removes the listeners.
 	} );
 
 #if HAVE_LIBEIS
