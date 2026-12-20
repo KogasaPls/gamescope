@@ -1042,7 +1042,24 @@ void VKAPI_CALL destroyTestSurface(VkInstance, VkSurfaceKHR surface, const VkAll
     destroyedSurfaces.push_back(surface);
   destroyedWhileTracked |= GamescopeWSILayer::gamescopeSurfaces.find(surface) != nullptr;
 }
+VkResult VKAPI_CALL surfaceCaps(VkPhysicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR *, VkSurfaceCapabilities2KHR *caps) {
+  if (auto *timing = vkroots::FindInChainMutable<VkPresentTimingSurfaceCapabilitiesEXT>(caps))
+    timing->presentTimingSupported = timing->presentAtAbsoluteTimeSupported = timing->presentAtRelativeTimeSupported = VK_TRUE;
+  return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL surfaceFormats(VkPhysicalDevice, VkSurfaceKHR, uint32_t *count, VkSurfaceFormatKHR *formats) {
+  const std::array values{VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+  return vkroots::array(values, count, formats);
+}
+
 PFN_vkVoidFunction getSurfaceProc(VkInstance instance, const char *name) {
+  if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(surfaceCaps);
+  if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(surfaceFormats);
+  if (std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(calibrationExtensions);
   if (std::strcmp(name, "vkCreateWaylandSurfaceKHR") == 0)
     return reinterpret_cast<PFN_vkVoidFunction>(createTestSurface);
   if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)
@@ -1101,7 +1118,21 @@ TEST_CASE("Missing compositor globals unwind their other bindings", "[present_ti
 
 namespace {
 void VKAPI_CALL destroyTestSwapchain(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks *) {}
+VkResult VKAPI_CALL createTestSwapchain(VkDevice, const VkSwapchainCreateInfoKHR *info,
+                                      const VkAllocationCallbacks *, VkSwapchainKHR *swapchain) {
+  CHECK_FALSE(info->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
+  *swapchain = fakeHandle<VkSwapchainKHR>(++surfaceSerial);
+  return VK_SUCCESS;
+}
+VkResult VKAPI_CALL getTestImages(VkDevice, VkSwapchainKHR, uint32_t *count, VkImage *) {
+  *count = 3;
+  return VK_SUCCESS;
+}
 PFN_vkVoidFunction getSurfaceDeviceProc(VkDevice device, const char *name) {
+  if (std::strcmp(name, "vkCreateSwapchainKHR") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(createTestSwapchain);
+  if (std::strcmp(name, "vkGetSwapchainImagesKHR") == 0)
+    return reinterpret_cast<PFN_vkVoidFunction>(getTestImages);
   if (std::strcmp(name, "vkDestroySwapchainKHR") == 0)
     return reinterpret_cast<PFN_vkVoidFunction>(destroyTestSwapchain);
   return getDeviceProc(device, name);
@@ -1305,4 +1336,160 @@ TEST_CASE("A timed present round-trips through the gamescope protocol", "[presen
   VkDeviceOverrides::DestroySwapchainKHR(device, VK_NULL_HANDLE, handle, nullptr);
   gamescopeSurfaces.erase(surface);
   wl_surface_destroy(appSurface);
+}
+
+TEST_CASE("Wayland feedback follows the application surface commit", "[present_timing_layer][wayland_feedback]") {
+  using namespace GamescopeWSILayer;
+  uint32_t version = 3;
+  driver = {};
+  driver.khr = true;
+  SECTION("Current peer") {}
+  SECTION("First timing protocol") { version = 2; }
+  SECTION("Application connected to an older server") { version = 1; }
+  SECTION("Driver dependency missing") { driver.khr = false; }
+
+  WaylandTestServer instancePeer(true, 3);
+  WaylandTestServer peer(true, version);
+  const auto instance = fakeHandle<VkInstance>(2001);
+  REQUIRE(gamescopeInstances.create(instance, GamescopeInstanceData{.display = instancePeer.display, .swapchainFactoryVersion = 3}));
+  vkroots::VkInstanceDispatch dispatch(getSurfaceProc, instance, nullptr);
+  vkroots::VkPhysicalDeviceDispatch physical(VK_NULL_HANDLE, &dispatch);
+  auto *appSurface = peer.CreateSurface();
+  VkWaylandSurfaceCreateInfoKHR surfaceInfo{.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+    .display = peer.display, .surface = appSurface};
+  VkSurfaceKHR surface{};
+  surfaceResult = VK_SUCCESS;
+  REQUIRE(VkInstanceOverrides::CreateWaylandSurfaceKHR(dispatch, instance, &surfaceInfo, nullptr, &surface) == VK_SUCCESS);
+  defer(gamescopeInstances.erase(instance));
+  defer(wl_surface_destroy(appSurface));
+  defer(VkInstanceOverrides::DestroySurfaceKHR(dispatch, instance, surface, nullptr));
+  VkPhysicalDeviceSurfaceInfo2KHR query{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .surface = surface};
+  VkPresentTimingSurfaceCapabilitiesEXT timing{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
+  VkSurfaceCapabilities2KHR caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &timing};
+  REQUIRE(VkInstanceOverrides::GetPhysicalDeviceSurfaceCapabilities2KHR(physical, VK_NULL_HANDLE, &query, &caps) == VK_SUCCESS);
+  const bool supported = version >= 2 && driver.khr;
+  CHECK(bool(timing.presentTimingSupported) == supported);
+  CHECK_FALSE(timing.presentAtAbsoluteTimeSupported);
+  CHECK_FALSE(timing.presentAtRelativeTimeSupported);
+  CHECK(bool(timing.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) == supported);
+  CHECK(bool(timing.presentStageQueries & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) == supported);
+
+  VkDeviceCreateInfo deviceInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  vkroots::VkDeviceDispatch device(getSurfaceDeviceProc, VK_NULL_HANDLE, VK_NULL_HANDLE, &physical, &deviceInfo);
+  vkroots::VkQueueDispatch queue(VK_NULL_HANDLE, &device);
+  VkSwapchainCreateInfoKHR create{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+    .surface = surface, .minImageCount = 3, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+    .imageExtent = {640, 480}, .presentMode = VK_PRESENT_MODE_MAILBOX_KHR};
+  if (supported)
+    create.flags = VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+  VkSwapchainKHR handle{};
+  REQUIRE(VkDeviceOverrides::CreateSwapchainKHR(device, VK_NULL_HANDLE, &create, nullptr, &handle) == VK_SUCCESS);
+  defer(VkDeviceOverrides::DestroySwapchainKHR(device, VK_NULL_HANDLE, handle, nullptr));
+  if (supported)
+    REQUIRE(VkDeviceOverrides::SetSwapchainPresentTimingQueueSizeEXT(device, VK_NULL_HANDLE, handle, 3) == VK_SUCCESS);
+
+  VkPresentTimingInfoEXT request{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+    .presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT};
+  VkPresentTimingsInfoEXT requests{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, nullptr, 1, &request};
+  uint32_t image = 0;
+  VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, supported ? &requests : nullptr, 0, nullptr, 1, &handle, &image};
+  presentCalls = failPresent = 0;
+  failSwapchain = VK_NULL_HANDLE;
+  inspectPresent = [&](const VkPresentInfoKHR *driverInfo) {
+    CHECK_FALSE(vkroots::FindInChain<VkPresentTimingsInfoEXT>(driverInfo));
+    if (presentCalls + 1 != failPresent)
+      wl_surface_commit(appSurface);
+  };
+  defer(inspectPresent = nullptr);
+  for (image = 0; image < 3; ++image)
+    REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+  peer.Sync();
+  instancePeer.Sync();
+  CHECK(instancePeer.TimingRequests().empty());
+  auto sent = peer.TimingRequests();
+  std::vector<uint64_t> commits;
+  peer.Run([&] { commits = peer.committedSerials; });
+  REQUIRE(commits.size() == 3);
+  CHECK(sent.size() == (supported ? 3 : 0));
+  if (supported && sent.size() == 3) {
+    peer.SendTimingProperties(4'166'667, 4'166'667);
+    for (int i : {2, 0, 1}) {
+      CHECK(commits[i] == sent[i].serial);
+      CHECK(commits[i] != 0);
+      CHECK(sent[i].target == 0);
+      CHECK(sent[i].flags == 0);
+      peer.SendPresentTiming(sent[i].serial, i == 1 ? 0 : 10, i == 1 ? 0 : 20, i == 1 ? 0 : 100 + i);
+    }
+    peer.Sync();
+    VkSwapchainTimingPropertiesEXT properties{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
+    uint64_t counter = 0;
+    REQUIRE(VkDeviceOverrides::GetSwapchainTimingPropertiesEXT(device, VK_NULL_HANDLE, handle, &properties, &counter) == VK_SUCCESS);
+    CHECK(properties.refreshDuration == 4'166'667);
+    for (uint64_t expected : {100, 0, 102}) {
+      TimingRecord r;
+      r.info.swapchain = handle;
+      auto result = VkDeviceOverrides::GetPastPresentationTimingEXT(device, VK_NULL_HANDLE, &r.info, &r.properties);
+      CHECK((result == VK_SUCCESS || result == VK_INCOMPLETE));
+      CHECK(r.properties.presentationTimingCount == 1);
+      CHECK(r.timing.reportComplete);
+      CHECK(r.stage.time == expected);
+    }
+    image = 0;
+    failPresent = presentCalls + 1;
+    CHECK(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    info.pNext = nullptr;
+    REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+    peer.Sync();
+    peer.Run([&] { commits = peer.committedSerials; });
+    REQUIRE(commits.size() == 4);
+    CHECK(commits.back() == 0);
+
+    // A legacy request still owns the target when a second client asks
+    // only for a timestamp. Older factories cannot send both wire events.
+    VkPresentTimeGOOGLE target{17, 0x1'0000'0001};
+    VkPresentTimesInfoGOOGLE legacy{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, &requests, 1, &target};
+    info.pNext = &legacy;
+    REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+    peer.Sync();
+    auto combined = peer.TimingRequests().back();
+    CHECK(combined.target == target.desiredPresentTime);
+    CHECK(combined.flags == 0);
+    CHECK(combined.googleId == (version >= 3 ? std::optional{target.presentID} : std::nullopt));
+    peer.SendPresentTiming(combined.serial, 40, 50, target.desiredPresentTime + 20);
+    peer.Sync();
+    TimingRecord combinedResult;
+    combinedResult.info.swapchain = handle;
+    CHECK(VkDeviceOverrides::GetPastPresentationTimingEXT(device, VK_NULL_HANDLE, &combinedResult.info, &combinedResult.properties) == VK_SUCCESS);
+    CHECK(combinedResult.stage.time == target.desiredPresentTime + 20);
+    if (version == 2) {
+      VkPastPresentationTimingGOOGLE past{};
+      uint32_t count = 1;
+      CHECK(VkDeviceOverrides::GetPastPresentationTimingGOOGLE(device, VK_NULL_HANDLE, handle, &count, &past) == VK_SUCCESS);
+      CHECK(count == 1);
+      CHECK(past.presentID == target.presentID);
+      CHECK(past.desiredPresentTime == target.desiredPresentTime);
+      CHECK(past.actualPresentTime == combinedResult.stage.time);
+    }
+
+    create.oldSwapchain = handle;
+    VkSwapchainKHR replacement{};
+    REQUIRE(VkDeviceOverrides::CreateSwapchainKHR(device, VK_NULL_HANDLE, &create, nullptr, &replacement) == VK_SUCCESS);
+    defer(VkDeviceOverrides::DestroySwapchainKHR(device, VK_NULL_HANDLE, replacement, nullptr));
+    CHECK(*gamescopeSwapchains.find(handle)->retired);
+    CHECK_FALSE(*gamescopeSwapchains.find(replacement)->retired);
+    REQUIRE(VkDeviceOverrides::SetSwapchainPresentTimingQueueSizeEXT(device, VK_NULL_HANDLE, replacement, 1) == VK_SUCCESS);
+    info.pNext = &requests;
+    info.pSwapchains = &replacement;
+    REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
+    peer.Sync();
+    auto next = peer.TimingRequests().back();
+    CHECK(next.target == 0);
+    CHECK_FALSE(next.googleId);
+    peer.SendPresentTiming(next.serial, 60, 70, 80);
+    peer.Sync();
+    TimingRecord first;
+    first.info.swapchain = replacement;
+    CHECK(VkDeviceOverrides::GetPastPresentationTimingEXT(device, VK_NULL_HANDLE, &first.info, &first.properties) == VK_SUCCESS);
+    CHECK(first.stage.time == 80);
+  }
 }
