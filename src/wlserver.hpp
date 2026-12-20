@@ -24,6 +24,7 @@
 #include "vulkan_include.h"
 
 #include "steamcompmgr_shared.hpp"
+#include "guest_cursor.hpp"
 #include "relative_motion.hpp"
 
 #if HAVE_DRM
@@ -333,14 +334,6 @@ std::pair<int, int> wlserver_get_layer_space();
 void wlserver_refresh_overlay_pointer_target();
 void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY );
 
-struct ClientCursorImage_t
-{
-	std::vector<uint32_t> pixels;
-	int32_t nWidth = 0;
-	int32_t nHeight = 0;
-	int32_t nHotspotX = 0;
-	int32_t nHotspotY = 0;
-};
 // Both may be called from any thread. Serial 0 means use XFixes.
 uint64_t wlserver_client_cursor_serial();
 ClientCursorImage_t wlserver_client_cursor_image();
