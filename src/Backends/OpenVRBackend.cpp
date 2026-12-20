@@ -1900,10 +1900,12 @@ namespace gamescope
 
         bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
 
-        // Non-Steam windows NEVER use composition!
+        // Non-Steam windows normally use direct planes. They cannot
+        // represent a guest crop or buffer transform.
         bool bExplicitNonSteam = VirtualConnectorKeyIsNonSteamWindow( GetVirtualConnectorKey() );
         if ( bExplicitNonSteam )
             bNeedsFullComposite = false;
+        bNeedsFullComposite |= pFrameInfo->HasGuestViewport();
 
         if ( !bNeedsFullComposite )
         {

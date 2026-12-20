@@ -1724,6 +1724,7 @@ namespace gamescope
             for ( int i = 0; i < pFrameInfo->layers.count(); i++ )
             {
                 const auto &layer = pFrameInfo->layers.get( i );
+                bNeedsFullComposite |= layer.viewport.Transformed();
                 bNeedsFullComposite |= layer.tex && ( !layer.tex->GetBackendFb() || layer.opacity != 1.0f );
                 if ( layer.acquirePoint && ( !cv_wayland_explicit_sync || !m_pBackend->m_pSyncManager || m_pBackend->m_bSyncFailed ) )
                     bNeedsFullComposite = true; // Vulkan consumes the pending acquire.
@@ -2627,10 +2628,10 @@ namespace gamescope
                     .pBuffer     = nullptr,
                     .nDestX      = layerRect.nX,
                     .nDestY      = layerRect.nY,
-                    .flSrcX      = 0.0,
-                    .flSrcY      = 0.0,
-                    .flSrcWidth  = double( pLayer->tex->width() ),
-                    .flSrcHeight = double( pLayer->tex->height() ),
+                    .flSrcX      = pLayer->viewport.x,
+                    .flSrcY      = pLayer->viewport.y,
+                    .flSrcWidth  = pLayer->viewport.Active() ? pLayer->viewport.width : double( pLayer->tex->width() ),
+                    .flSrcHeight = pLayer->viewport.Active() ? pLayer->viewport.height : double( pLayer->tex->height() ),
                     .nDstWidth   = int32_t( layerRect.uWidth ),
                     .nDstHeight  = int32_t( layerRect.uHeight ),
                     .eColorspace = pLayer->colorspace,

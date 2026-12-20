@@ -35,6 +35,8 @@
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_fractional_scale_v1.h>
+#include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_keyboard_group.h>
@@ -65,6 +67,7 @@
 #include "wlserver_cursor_helpers.hpp"
 #include "child_frame_callback.hpp"
 #include "guest_output.hpp"
+#include "guest_surface.hpp"
 #include "dmabuf_feedback_helpers.hpp"
 #include "hdmi.h"
 #include "main.hpp"
@@ -129,6 +132,7 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint();
 static bool wlserver_constraint_is_adopted();
 static void wlserver_refresh_pointer_target();
+static void wlserver_release_held_pointer_buttons();
 static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface );
 static void wlserver_note_press( struct wlr_surface *pSurface );
 static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy );
@@ -344,6 +348,15 @@ static void handle_child_unmap( struct wl_listener *listener, void * )
 		if ( auto *server = wlserver_get_xwayland_server( 0 ) )
 			wlr_surface_send_leave( info->wlr, server->get_output() );
 	}
+	// The parent can keep focus when a dragged subsurface or popup
+	// disappears. Finish its implicit grab before selecting the next hit.
+	if ( !g_bShutdownWLServer && !info->xdg_surface && !info->x11_surface &&
+	     wlserver.wlr.seat && wlserver.wlr.seat->pointer_state.focused_surface == info->wlr )
+	{
+		wlserver_release_held_pointer_buttons();
+		wlr_seat_pointer_notify_clear_focus( wlserver.wlr.seat );
+		wlserver_refresh_pointer_target();
+	}
 	info->childPresentation.reset();
 	// The old parent is still available here, even on role destruction.
 	damage_child_root( info->wlr );
@@ -397,8 +410,6 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	{
 		wlserver_xdg_surface_info->nSurfaceWidth = wlr_surface->current.width;
 		wlserver_xdg_surface_info->nSurfaceHeight = wlr_surface->current.height;
-		wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
-		wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
 
 		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
@@ -465,6 +476,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	}
 	else if (wlserver_xdg_surface_info)
 	{
+		entry.viewport = gamescope::SurfaceViewport( wlr_surface );
 		wlserver_xdg_commit( std::move( entry ) );
 	}
 	else if ( wlr_subsurface_try_from_wlr_surface( wlr_surface ) ||
@@ -1091,6 +1103,10 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 {
 	struct wlr_surface *wlr_surf = (struct wlr_surface *)data;
 	uint32_t id = wl_resource_get_id(wlr_surf->resource);
+
+	// The outer compositor scales the nested window. Its preference
+	// must never multiply the pixel dimensions of the guest output.
+	wlr_fractional_scale_v1_notify_scale( wlr_surf, 1.0 );
 
 	wlserver_wl_surface_info *wl_surface_info = new wlserver_wl_surface_info;
 	wl_surface_info->wlr = wlr_surf;
@@ -2353,6 +2369,14 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	if ( cv_drm_debug_disable_explicit_sync && iface->name == "wp_linux_drm_syncobj_manager_v1"sv )
 		return false;
 
+	// Xwayland's bypass buffers do not share the shell geometry.
+	if ( iface->name == "wp_viewporter"sv || iface->name == "wp_fractional_scale_manager_v1"sv )
+	{
+		for ( const auto &server : wlserver.wlr.xwayland_servers )
+			if ( server && server->get_client() == client )
+				return false;
+	}
+
 	if (strcmp(iface->name, wl_output_interface.name) != 0)
 		return true;
 
@@ -3193,16 +3217,24 @@ static void wlserver_read_client_cursor()
 		size_t uStride = 0;
 		if ( pTex && pTex->buf && wlr_buffer_begin_data_ptr_access( pTex->buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &pData, &uFormat, &uStride ) )
 		{
-			if ( uFormat == DRM_FORMAT_ARGB8888 || uFormat == DRM_FORMAT_XRGB8888 )
+			const auto view = gamescope::SurfaceViewport( pSurface );
+			const int width = view.Active() ? view.destWidth : pTex->buf->width;
+			const int height = view.Active() ? view.destHeight : pTex->buf->height;
+			// An arbitrarily large viewport can reference a tiny buffer.
+			if ( ( uFormat == DRM_FORMAT_ARGB8888 || uFormat == DRM_FORMAT_XRGB8888 ) &&
+			     width > 0 && height > 0 && width <= 4096 && height <= 4096 )
 			{
-				image.nWidth = pTex->buf->width;
-				image.nHeight = pTex->buf->height;
-				image.pixels.resize( size_t( image.nWidth ) * image.nHeight );
-				for ( int32_t y = 0; y < image.nHeight; y++ )
+				image.nWidth = width;
+				image.nHeight = height;
+				image.pixels.resize( size_t( width ) * height );
+				for ( int y = 0; y < height; y++ )
 				{
-					const uint32_t *pRow = (const uint32_t *)( (const uint8_t *)pData + y * uStride );
-					for ( int32_t x = 0; x < image.nWidth; x++ )
-						image.pixels[ y * image.nWidth + x ] = uFormat == DRM_FORMAT_XRGB8888 ? ( pRow[ x ] | 0xff000000 ) : pRow[ x ];
+					for ( int x = 0; x < width; x++ )
+					{
+						auto [sx, sy] = view.Pixel( x, y, pTex->buf->width, pTex->buf->height );
+						const uint32_t *pRow = (const uint32_t *)( (const uint8_t *)pData + sy * uStride );
+						image.pixels[ y * width + x ] = uFormat == DRM_FORMAT_XRGB8888 ? ( pRow[ sx ] | 0xff000000 ) : pRow[ sx ];
+					}
 				}
 			}
 			wlr_buffer_end_data_ptr_access( pTex->buf );
@@ -3438,6 +3470,12 @@ static bool wlserver_create( void ) {
 	wlserver.wlr.compositor = wlr_compositor_create(wlserver.display, 5, wlserver.wlr.renderer);
 
 	wl_signal_add( &wlserver.wlr.compositor->events.new_surface, &new_surface_listener );
+
+	if ( !wlr_viewporter_create( wlserver.display ) || !wlr_fractional_scale_manager_v1_create( wlserver.display, 1 ) )
+	{
+		wl_log.errorf( "Unable to create guest viewport interfaces" );
+		return false;
+	}
 
 	if ( !wlr_subcompositor_create( wlserver.display ) )
 	{
@@ -4132,71 +4170,17 @@ static void wlserver_clampcursor()
 	wlserver.mouse_surface_cursory = std::clamp( wlserver.mouse_surface_cursory, extents.flMinY, std::max( extents.flMaxY - 1.0, extents.flMinY ) );
 }
 
-struct wlserver_popup_surface_search
-{
-	struct wlr_surface *pSurface;
-	int nX = 0;
-	int nY = 0;
-	bool bFound = false;
-};
-
-// While a button is held, the seat's pointer focus keeps the pointer if it is
-// the root surface or one of its popup surfaces, with coordinates local to it.
-// Returns nullptr when no button is held or the focus is not in that tree.
-static struct wlr_surface *wlserver_held_pointer_surface( struct wlr_surface *root, double x, double y, double *sx, double *sy )
-{
-	struct wlr_seat_pointer_state *pState = &wlserver.wlr.seat->pointer_state;
-	struct wlr_surface *pHeld = pState->focused_surface;
-	if ( pState->button_count == 0 || !pHeld )
-		return nullptr;
-
-	if ( pHeld == root )
-	{
-		*sx = x;
-		*sy = y;
-		return root;
-	}
-
-	struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( root );
-	if ( !xdg_surface )
-		return nullptr;
-
-	wlserver_popup_surface_search search = { .pSurface = pHeld };
-	wlr_xdg_surface_for_each_popup_surface( xdg_surface, []( struct wlr_surface *pSurface, int nX, int nY, void *pData )
-	{
-		auto *pSearch = static_cast<wlserver_popup_surface_search *>( pData );
-		if ( pSearch->bFound || pSurface != pSearch->pSurface )
-			return;
-
-		pSearch->nX = nX;
-		pSearch->nY = nY;
-		pSearch->bFound = true;
-	}, &search );
-
-	if ( !search.bFound )
-		return nullptr;
-
-	*sx = x - search.nX;
-	*sy = y - search.nY;
-	return pHeld;
-}
-
 static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surface, double x, double y, double *sx, double *sy )
 {
-	if ( !surface )
-		return nullptr;
-
-	// wlroots forgets held buttons when pointer focus changes surface, so the
-	// surface that saw the press keeps the pointer until the release.
-	if ( struct wlr_surface *held = wlserver_held_pointer_surface( surface, x, y, sx, sy ) )
-		return held;
-
-	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( surface ) )
-		if ( struct wlr_surface *hit = wlr_xdg_surface_popup_surface_at( xdg_surface, x, y, sx, sy ) )
-			return hit;
-
 	*sx = x;
 	*sy = y;
+	if ( !surface )
+		return nullptr;
+	if ( auto *xdg = wlr_xdg_surface_try_from_wlr_surface( surface ) )
+	{
+		const auto &pointer = wlserver.wlr.seat->pointer_state;
+		return gamescope::PointerSurfaceAt( xdg, pointer.button_count ? pointer.focused_surface : nullptr, x, y, sx, sy );
+	}
 	return surface;
 }
 
@@ -4360,10 +4344,13 @@ void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
 
 static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy )
 {
-	if ( !surface || wlserver.wlr.seat->pointer_state.focused_surface == surface )
+	if ( wlserver.wlr.seat->pointer_state.focused_surface == surface )
 		return;
 
-	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+	if ( surface )
+		wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+	else
+		wlr_seat_pointer_notify_clear_focus( wlserver.wlr.seat );
 
 	// The old constraint's hint is in the previous surface's coordinates.
 	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
@@ -4784,7 +4771,12 @@ void wlserver_mousebutton( int button, bool press, uint32_t time )
 	assert( wlserver_is_command_thread() );
 
 	if ( press )
+	{
+		// A popup, viewport or input region may have moved under a still pointer.
+		if ( wlserver.mouse_focus_surface && wlr_xdg_surface_try_from_wlr_surface( wlserver.mouse_focus_surface ) )
+			wlserver_refresh_pointer_target();
 		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
+	}
 
 	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 

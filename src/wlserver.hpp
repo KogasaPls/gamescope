@@ -24,6 +24,7 @@
 #include "vulkan_include.h"
 
 #include "steamcompmgr_shared.hpp"
+#include "guest_viewport.hpp"
 #include "guest_cursor.hpp"
 #include "relative_motion.hpp"
 
@@ -55,6 +56,7 @@ struct ResListEntry_t {
 	pixman_box32_t damageExtents;
 	std::vector<pixman_box32_t> damage;
 	uint64_t guestFrameId = 0;
+	gamescope::GuestViewport viewport;
 };
 
 // A commit for a surface that is not a toplevel. These are composited as part
