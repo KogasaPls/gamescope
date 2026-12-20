@@ -3836,11 +3836,11 @@ namespace gamescope
         const bool bShowCursor = !bLocked || m_InputThread.CanWarpPointer();
 
         if ( !bCompositeCursor && bUseHostCursor && m_pDefaultCursorSurface )
-            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pDefaultCursorSurface, m_pDefaultCursorInfo->uXHotspot, m_pDefaultCursorInfo->uYHotspot );
+            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pDefaultCursorSurface, m_pDefaultCursorInfo->nXHotspot, m_pDefaultCursorInfo->nYHotspot );
         else if ( !bCompositeCursor && bShowCursor && m_pCursorSurface )
             wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pCursorSurface,
-                WaylandScalePositionToLogical( m_pCursorInfo->uXHotspot, GetCursorScale() ),
-                WaylandScalePositionToLogical( m_pCursorInfo->uYHotspot, GetCursorScale() ) );
+                WaylandScalePositionToLogical( m_pCursorInfo->nXHotspot, GetCursorScale() ),
+                WaylandScalePositionToLogical( m_pCursorInfo->nYHotspot, GetCursorScale() ) );
         else
             wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, nullptr, 0, 0 );
     }

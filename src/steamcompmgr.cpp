@@ -2406,8 +2406,6 @@ bool MouseCursor::getTexture()
 		clientXPixels.assign( clientImage.pixels.begin(), clientImage.pixels.end() );
 		clientXImage.width = clientImage.nWidth;
 		clientXImage.height = clientImage.nHeight;
-		clientXImage.xhot = clientImage.nHotspotX;
-		clientXImage.yhot = clientImage.nHotspotY;
 		clientXImage.pixels = clientXPixels.data();
 		image = &clientXImage;
 	}
@@ -2425,8 +2423,9 @@ bool MouseCursor::getTexture()
 	static uint64_t s_ulCursorImageSerial = 0;
 	m_ulImageSerial = ++s_ulCursorImageSerial;
 
-	m_hotspotX = image->xhot;
-	m_hotspotY = image->yhot;
+	// XFixes narrows signed Wayland hotspots to unsigned short.
+	m_hotspotX = ulClientCursorSerial ? clientImage.nHotspotX : image->xhot;
+	m_hotspotY = ulClientCursorSerial ? clientImage.nHotspotY : image->yhot;
 
 	int nDesiredWidth = image->width;
 	int nDesiredHeight = image->height;
@@ -2440,6 +2439,7 @@ bool MouseCursor::getTexture()
 	glm::uvec2 surfaceSize = GetBackend()->CursorSurfaceSize( glm::uvec2{ (uint32_t)nDesiredWidth, (uint32_t)nDesiredHeight } );
 	surfaceWidth = surfaceSize.x;
 	surfaceHeight = surfaceSize.y;
+	gamescope::guest_cursor::Fit( nDesiredWidth, nDesiredHeight, surfaceWidth, surfaceHeight );
 
 	m_texture = nullptr;
 
@@ -2452,7 +2452,7 @@ bool MouseCursor::getTexture()
 	int nContentWidth = image->width;
 	int nContentHeight = image->height;
 
-	if (image->width && image->height)
+	if ( image->width && image->height && surfaceWidth && surfaceHeight )
 	{
 		if ( nDesiredWidth < image->width || nDesiredHeight < image->height )
 		{
@@ -2477,8 +2477,8 @@ bool MouseCursor::getTexture()
 				}
 			}
 
-			m_hotspotX = ( m_hotspotX * nDesiredWidth ) / image->width;
-			m_hotspotY = ( m_hotspotY * nDesiredHeight ) / image->height;
+			m_hotspotX = int64_t( m_hotspotX ) * nDesiredWidth / image->width;
+			m_hotspotY = int64_t( m_hotspotY ) * nDesiredHeight / image->height;
 
 			nContentWidth = nDesiredWidth;
 			nContentHeight = nDesiredHeight;
@@ -2543,8 +2543,8 @@ bool MouseCursor::getTexture()
 				.pPixels   = std::move( cursorBuffer ),
 				.uWidth    = (uint32_t) nDesiredWidth,
 				.uHeight   = (uint32_t) nDesiredHeight,
-				.uXHotspot = image->xhot,
-				.uYHotspot = image->yhot,
+				.nXHotspot = m_hotspotX,
+				.nYHotspot = m_hotspotY,
 			});
 		pMouseConnector->GetNestedHints()->SetCursorImage( std::move( info ) );
 	}
@@ -6215,28 +6215,9 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		 pFocus->extraExternalOverlayWindows != previousLocalFocus.extraExternalOverlayWindows )
 		hasRepaintNonBasePlane = true;
 
-	// Pick cursor from our input focus window
-
-	// Initially pick cursor from the ctx of our input focus.
-	if (pFocus->inputFocusWindow)
-	{
-		if (pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND)
-			pFocus->cursor = pFocus->inputFocusWindow->xwayland().ctx->cursor.get();
-		else
-		{
-			// TODO XDG:
-			// Implement cursor support.
-			// Probably want some form of abstraction here for
-			// wl cursor vs x11 cursor given we have virtual cursors.
-			// wlserver should update wl cursor pos xy directly.
-			static bool s_once = false;
-			if (!s_once)
-			{
-				xwm_log.errorf("NO CURSOR IMPL XDG");
-				s_once = true;
-			}
-		}
-	}
+	// Native cursor images and shapes use the root cursor selected above.
+	if ( pFocus->inputFocusWindow && pFocus->inputFocusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
+		pFocus->cursor = pFocus->inputFocusWindow->xwayland().ctx->cursor.get();
 
 	if (pFocus->inputFocusWindow)
 		pFocus->inputFocusMode = pFocus->inputFocusWindow->inputFocusMode;
@@ -10939,8 +10920,8 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 				reinterpret_cast<char *>( pHostCursor->pPixels.data() ),
 				pHostCursor->uWidth,
 				pHostCursor->uHeight,
-				pHostCursor->uXHotspot,
-				pHostCursor->uYHotspot );
+				pHostCursor->nXHotspot,
+				pHostCursor->nYHotspot );
 		}
 		else
 		{

@@ -1772,15 +1772,15 @@ namespace gamescope
             vr::VROverlay()->SetOverlayWidthInMeters( m_CursorPlane.GetOverlay(), cv_vr_cursor_size_in_meters );
 
             vr::HmdVector2_t vHotspot;
-            vHotspot.v[ 0 ] = static_cast< float >( pCursorInfo->uXHotspot ) / pCursorInfo->uWidth;
-            vHotspot.v[ 1 ] = static_cast< float >( pCursorInfo->uYHotspot ) / pCursorInfo->uHeight;
+            vHotspot.v[ 0 ] = static_cast< float >( pCursorInfo->nXHotspot ) / pCursorInfo->uWidth;
+            vHotspot.v[ 1 ] = static_cast< float >( pCursorInfo->nYHotspot ) / pCursorInfo->uHeight;
             vr::VROverlay()->SetOverlayTransformCursor( m_CursorPlane.GetOverlay(), &vHotspot );
 
             // The layer is placed by its top-left corner, add the hotspot back to get the pointer.
             vr::HmdVector2_t vMousePos =
             {
-                static_cast<float>( -pCursorLayer->offset.x + pCursorInfo->uXHotspot / pCursorLayer->scale.x ),
-                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y - pCursorInfo->uYHotspot / pCursorLayer->scale.y ),
+                static_cast<float>( -pCursorLayer->offset.x + pCursorInfo->nXHotspot / pCursorLayer->scale.x ),
+                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y - pCursorInfo->nYHotspot / pCursorLayer->scale.y ),
             };
 
             FrameInfo_t::Layer_t textureLayer = *pCursorLayer;
