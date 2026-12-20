@@ -1,6 +1,8 @@
 #pragma once
 
 #include "gamescope_shared.h"
+#include "app_viewport_helpers.hpp"
+#include <vector>
 #include <memory>
 #include <optional>
 
@@ -25,6 +27,7 @@ namespace gamescope
         std::shared_ptr<gamescope::BackendBlob> pHDRMetadata;
         bool bOpaque;
         uint32_t uFractionalScale;
+        std::vector<app_viewport::Rect> partialOpaque;
     };
 
     enum class PlaneUpdate { Skip, Commit, SetLayout };

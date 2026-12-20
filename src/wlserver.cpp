@@ -39,6 +39,7 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_seat.h>
@@ -326,9 +327,43 @@ static void damage_child_root( struct wlr_surface *surface )
 	}
 }
 
+static void idle_inhibitors_changed()
+{
+	if ( !g_bShutdownWLServer && !wlserver.idle_dirty.exchange( true ) )
+		nudge_steamcompmgr();
+}
+
+static void handle_idle_inhibitor( wl_listener *, void *data )
+{
+	auto *inhibitor = static_cast<wlr_idle_inhibitor_v1 *>( data );
+	auto surface = wlserver_surface_get_ref( inhibitor->surface );
+	if ( !surface )
+		return;
+
+	struct Inhibitor
+	{
+		wl_listener destroy;
+		std::shared_ptr<wlserver_surface_ref> surface;
+	};
+	if ( surface->idle.Add() )
+		idle_inhibitors_changed();
+	auto *entry = new Inhibitor{ {}, std::move( surface ) };
+	entry->destroy.notify = []( wl_listener *listener, void * )
+	{
+		Inhibitor *entry = wl_container_of( listener, entry, destroy );
+		wl_list_remove( &entry->destroy.link );
+		if ( entry->surface->idle.Remove() )
+			idle_inhibitors_changed();
+		delete entry;
+	};
+	wl_signal_add( &inhibitor->events.destroy, &entry->destroy );
+}
+
 static void handle_child_map( struct wl_listener *listener, void * )
 {
 	wlserver_wl_surface_info *info = wl_container_of( listener, info, map );
+	if ( info->pRef && info->pRef->idle.SetMapped( true ) )
+		idle_inhibitors_changed();
 	// Native clients see one output. Track the whole tree, including
 	// popups and subsurfaces, so late wl_output binds also get enter.
 	auto *root = get_wl_surface_info( surface_tree_root( info->wlr ) );
@@ -343,6 +378,8 @@ static void handle_child_map( struct wl_listener *listener, void * )
 static void handle_child_unmap( struct wl_listener *listener, void * )
 {
 	wlserver_wl_surface_info *info = wl_container_of( listener, info, unmap );
+	if ( info->pRef && info->pRef->idle.SetMapped( false ) )
+		idle_inhibitors_changed();
 	if ( !g_bShutdownWLServer && !wl_list_empty( &info->wlr->current_outputs ) )
 	{
 		if ( auto *server = wlserver_get_xwayland_server( 0 ) )
@@ -477,6 +514,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	else if (wlserver_xdg_surface_info)
 	{
 		entry.viewport = gamescope::SurfaceViewport( wlr_surface );
+		entry.coverage = gamescope::SurfaceOpaqueRegion( wlr_surface );
 		wlserver_xdg_commit( std::move( entry ) );
 	}
 	else if ( wlr_subsurface_try_from_wlr_surface( wlr_surface ) ||
@@ -1006,7 +1044,11 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, destroy );
 	if ( surf->pRef )
+	{
+		if ( surf->pRef->idle.SetMapped( false ) )
+			idle_inhibitors_changed();
 		surf->pRef->pSurface = nullptr;
+	}
 	if (surf->x11_surface)
 	{
 		wlserver_x11_surface_info *x11_surface = surf->x11_surface;
@@ -2254,7 +2296,10 @@ std::shared_ptr<wlserver_surface_ref> wlserver_surface_get_ref( struct wlr_surfa
 		return nullptr;
 
 	if ( !pInfo->pRef )
+	{
 		pInfo->pRef = std::make_shared<wlserver_surface_ref>( pSurface );
+		pInfo->pRef->idle.SetMapped( pSurface->mapped );
+	}
 
 	return pInfo->pRef;
 }
@@ -2731,6 +2776,7 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 
 	wlserver_xdg_surface_info* xdg_surface_info = &window->xdg().surface;
 	xdg_surface_info->main_surface = surface;
+	xdg_surface_info->ref = wlserver_surface_get_ref( surface );
 	xdg_surface_info->win = window.get();
 
 	wlserver_surface->xdg_surface = xdg_surface_info;
@@ -3530,6 +3576,15 @@ static bool wlserver_create( void ) {
 	wlserver.new_pointer_constraint.notify = handle_pointer_constraint;
 	wl_signal_add(&wlserver.constraints->events.new_constraint, &wlserver.new_pointer_constraint);
 
+	if ( GetBackend()->SupportsIdleInhibit() )
+	{
+		auto *manager = wlr_idle_inhibit_v1_create( wlserver.display );
+		if ( !manager )
+			return false;
+		wlserver.new_idle_inhibitor.notify = handle_idle_inhibitor;
+		wl_signal_add( &manager->events.new_inhibitor, &wlserver.new_idle_inhibitor );
+	}
+
 	wlr_data_device_manager_create(wlserver.display);
 
 	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
@@ -3724,6 +3779,8 @@ void wlserver_run(void)
 		wl_list_remove( &new_surface_listener.link );
 		wl_list_remove( &new_input_listener.link );
 		wl_list_remove( &wlserver.new_pointer_constraint.link );
+		if ( wlserver.new_idle_inhibitor.notify )
+			wl_list_remove( &wlserver.new_idle_inhibitor.link );
 		wl_list_remove( &wlserver.new_xdg_toplevel.link );
 		wl_list_remove( &wlserver.new_layer_shell_surface.link );
 		wl_list_remove( &s_RequestSetSelectionListener.link );

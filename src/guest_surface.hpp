@@ -1,6 +1,7 @@
 #pragma once
 
 #include "guest_viewport.hpp"
+#include "Utils/LayerCoverage.h"
 #include "wlr_begin.hpp"
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -41,6 +42,11 @@ inline wlr_surface *PointerSurfaceAt( wlr_xdg_surface *root, wlr_surface *held,
 		}
 	}
 	return wlr_xdg_surface_surface_at( root, x, y, sx, sy );
+}
+
+inline SurfaceCoverage SurfaceOpaqueRegion( wlr_surface *surface )
+{
+	return SurfaceCoverage::Snapshot( &surface->opaque_region, surface->current.width, surface->current.height );
 }
 
 // Snapshot on the Wayland thread. The next commit can replace or clear a

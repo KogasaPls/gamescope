@@ -14,6 +14,7 @@ struct NestedPlaneGeometry
 	pixman_rectangle32_t rect{};
 	bool opaque = false;
 	bool onOutput = false;
+	std::span<const app_viewport::Rect> partialOpaque{};
 };
 
 // Use the largest exposed piece of guest content. An output enter is a
@@ -28,11 +29,11 @@ uint32_t NestedContentPlane( const Plane (&planes)[N], uint32_t *exposed = nullp
 	uint32_t selected = 0;
 	for ( std::size_t i = N; i-- > 0; )
 	{
-		auto [rect, opaque, onOutput] = planes[i].GetContentGeometry();
+		auto [rect, opaque, onOutput, partialOpaque] = planes[i].GetContentGeometry();
 		if ( !rect.width || !rect.height )
 			continue;
 
-		const uint64_t area = covered.Add( rect, opaque && i );
+		const uint64_t area = covered.Add( rect, opaque && i, partialOpaque );
 		if ( area && exposed )
 			*exposed |= 1u << i;
 		const std::pair score{ onOutput, area };

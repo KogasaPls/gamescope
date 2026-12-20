@@ -421,6 +421,8 @@ namespace gamescope
 
         virtual bool SupportsExplicitSync() const = 0;
 
+        virtual bool SupportsIdleInhibit() const { return false; }
+
         virtual bool SupportsScreenSleep() const
         {
             return false;

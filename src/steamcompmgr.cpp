@@ -1076,6 +1076,7 @@ struct BaseLayerInfo_t
 	// pre-emptively upscaled texture is output sized and needs no transform.
 	float windowScale[2] = { 1.0f, 1.0f };
 	float windowOffset[2] = {};
+	std::shared_ptr<wlserver_surface_ref> surface;
 	float opacity;
 	GamescopeUpscaleFilter filter;
 	// The requested upscale settings, to pick the commit's upscaled texture
@@ -2682,6 +2683,8 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 		return;
 
 	layer->opacity = bOverrideOpacity ? flOpacityScale : base.opacity * flOpacityScale;
+	layer->surface = base.surface;
+	layer->coverage = commit->coverage;
 
 	layer->tex = commit->GetTexture( base.eUpscaleFilter, base.eUpscaleScaler, layer->colorspace );
 	layer->producerRelease = commit->producerRelease;
@@ -2957,6 +2960,7 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->tex = pTex;
 	layer->surface = wlserver_surface_get_ref( surface );
 	layer->viewport = gamescope::SurfaceViewport( surface );
+	layer->coverage = gamescope::SurfaceOpaqueRegion( surface );
 	layer->filter = layer->viewport.Active() ? GamescopeUpscaleFilter::LINEAR : parentLayer->filter;
 
 	auto *pInfo = get_wl_surface_info( surface );
@@ -3056,7 +3060,10 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	layer->filter = ( flags & PaintWindowFlag::NoFilter ) ? GamescopeUpscaleFilter::LINEAR : frameInfo->eUpscaleFilter;
 
 	layer->tex = lastCommit->GetTexture( layer->filter, frameInfo->eUpscaleScaler, layer->colorspace );
+	if ( w->type == steamcompmgr_win_type_t::XDG )
+		layer->surface = w->xdg().surface.ref;
 	layer->viewport = lastCommit->viewport;
+	layer->coverage = lastCommit->coverage;
 	// Whole-image upscale passes cannot crop a guest buffer.
 	if ( layer->viewport.Active() )
 		layer->filter = GamescopeUpscaleFilter::LINEAR;
@@ -3200,6 +3207,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		basePlane.uOutputWidth = currentOutputWidth;
 		basePlane.uOutputHeight = currentOutputHeight;
 		basePlane.eAlphaBlendingMode = layer->eAlphaBlendingMode;
+		basePlane.surface = layer->surface;
 
 		pFocus->CachedPlanes[ HELD_COMMIT_BASE ] = basePlane;
 		if ( !(flags & PaintWindowFlag::FadeTarget) )
@@ -9938,7 +9946,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	if ( w->type == steamcompmgr_win_type_t::XDG )
 	{
 		already_exists = !w->commit_queue.empty() && w->commit_queue.back()->buf == buf &&
-			w->commit_queue.back()->viewport == reslistentry.viewport;
+			w->commit_queue.back()->viewport == reslistentry.viewport &&
+			w->commit_queue.back()->coverage == reslistentry.coverage;
 	}
 	else
 	{
@@ -9977,6 +9986,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	}
 
 	newCommit->viewport = reslistentry.viewport;
+	newCommit->coverage = std::move( reslistentry.coverage );
 	newCommit->bOverrideContent = reslistentry.surf == w->override_surface();
 	newCommit->pAcquirePoint = reslistentry.pAcquirePoint;
 	if ( newCommit->bOverrideContent )

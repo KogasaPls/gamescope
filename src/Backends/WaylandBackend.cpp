@@ -48,6 +48,7 @@
 #include <color-management-v1-client-protocol.h>
 #include <pointer-constraints-unstable-v1-client-protocol.h>
 #include <relative-pointer-unstable-v1-client-protocol.h>
+#include <idle-inhibit-unstable-v1-client-protocol.h>
 #include <pointer-warp-v1-client-protocol.h>
 #include <primary-selection-unstable-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
@@ -638,6 +639,7 @@ namespace gamescope
         virtual bool ShouldPaintCursor( bool bForceRelative ) override;
         virtual void SetPointerConfined( bool bConfined ) override;
         virtual void SetRelativeMouseMode( bool bRelative ) override;
+        void UpdateIdleInhibit();
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
@@ -657,6 +659,9 @@ namespace gamescope
         // One backing plane plus every layer steamcompmgr can hand us.
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
         ScanoutTrancheForwarder m_ScanoutTranches;
+        GuestIdlePlanes<std::shared_ptr<wlserver_surface_ref>, k_nMaxLayers> m_IdlePlanes;
+        uint32_t m_uExposed = 0;
+        zwp_idle_inhibitor_v1 *m_pIdleInhibitor = nullptr;
         bool m_bVisible = true;
         bool m_bWasCompositing = false;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
@@ -1072,6 +1077,7 @@ namespace gamescope
         virtual bool SupportsTearing() const override;
         virtual bool UsesVulkanSwapchain() const override;
         virtual bool SupportsIndependentRefresh() const override { return true; }
+        bool SupportsIdleInhibit() const override { return m_pIdleManager != nullptr; }
 
         virtual bool IsSessionBased() const override;
         virtual bool SupportsExplicitSync() const override;
@@ -1331,6 +1337,8 @@ namespace gamescope
         wp_fractional_scale_manager_v1 *m_pFractionalScaleManager = nullptr;
         wp_tearing_control_manager_v1 *m_pTearingControlManager = nullptr;
         wp_content_type_manager_v1 *m_pContentTypeManager = nullptr;
+        zwp_idle_inhibit_manager_v1 *m_pIdleManager = nullptr;
+        uint32_t m_uIdleManagerName = 0;
         xdg_toplevel_icon_manager_v1 *m_pToplevelIconManager = nullptr;
         xdg_toplevel_tag_manager_v1 *m_pToplevelTagManager = nullptr;
 
@@ -1556,6 +1564,8 @@ namespace gamescope
     CWaylandConnector::~CWaylandConnector()
     {
         std::unique_lock dispatchLock = m_pBackend->LockInputDispatch();
+        m_bVisible = false;
+        UpdateIdleInhibit();
         m_pBackend->OnConnectorDestroyed( this );
         // Destroying the proxy also drops any event libwayland has queued for
         // it, so no callback can reach this connector after here.
@@ -1746,7 +1756,7 @@ namespace gamescope
                     const auto &layer = pFrameInfo->layers.get( 0 );
                     // The toplevel has no subsurface position. Its clipped buffer
                     // must start at the viewport origin and fill the whole window.
-                    bNeedsBacking = layer.tex == nullptr || layer.hasAlpha() || layer.opacity != 1.0f ||
+                    bNeedsBacking = layer.tex == nullptr || !layer.isOpaque() ||
                                     !layer.OutputRect().Contains( frameViewport );
                 }
 
@@ -1754,7 +1764,7 @@ namespace gamescope
                 if ( bNeedsBacking )
                 {
                     CWaylandPlane *pPlane = &m_Planes[uCurrentPlane++];
-                    pPlane->Present(
+                    const auto backing = pPlane->Present(
                         WaylandPlaneState
                         {
                             .pBuffer     = m_pBackend->GetBlackFb()->GetHostBuffer(),
@@ -1768,6 +1778,8 @@ namespace gamescope
                             .bOpaque     = true,
                             .uFractionalScale = pPlane->GetScale(),
                         } );
+                    if ( backing != CWaylandPlane::Attachment::Retry )
+                        m_IdlePlanes.SetPlane( 0, nullptr );
                 }
 
                 firstGuestPlane = uCurrentPlane;
@@ -1776,6 +1788,11 @@ namespace gamescope
                 {
                     const auto *layer = i < pFrameInfo->layers.count() ? &pFrameInfo->layers.get( i ) : nullptr;
                     const auto attachment = m_Planes[uCurrentPlane++].Present( layer, frameViewport, &scanoutPlanes[i] );
+                    // A retry keeps the previous buffer on this host plane.
+                    if ( attachment == CWaylandPlane::Attachment::Attached && layer )
+                        m_IdlePlanes.SetPlane( uCurrentPlane - 1, layer->surface );
+                    else if ( attachment != CWaylandPlane::Attachment::Retry )
+                        m_IdlePlanes.SetPlane( uCurrentPlane - 1, nullptr );
                     if ( pFrameInfo->presentation && layer && layer->WantsPresentation() && layer->opacity > 0.0f )
                     {
                         if ( attachment == CWaylandPlane::Attachment::Attached )
@@ -1826,9 +1843,14 @@ namespace gamescope
                 compositeLayer.colorspace = pFrameInfo->outputEncodingEOTF == EOTF_PQ ? GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ : GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
                 const auto attachment = m_Planes[0].Present( &compositeLayer, frameViewport );
+                uint32_t exposed = 0;
+                const uint32_t visible = pFrameInfo->VisibleFeedbackLayers( frameViewport, &exposed );
+                if ( attachment == CWaylandPlane::Attachment::Attached )
+                    m_IdlePlanes.SetComposite( exposed, [&]( size_t i ) -> const auto & { return pFrameInfo->layers.get( i ).surface; } );
+                else if ( attachment != CWaylandPlane::Attachment::Retry )
+                    m_IdlePlanes.SetPlane( 0, nullptr );
                 if ( pFrameInfo->presentation )
                 {
-                    const uint32_t visible = pFrameInfo->VisibleFeedbackLayers( frameViewport );
                     if ( attachment == CWaylandPlane::Attachment::Attached )
                         pFrameInfo->presentation->sampled = visible;
                     else if ( attachment == CWaylandPlane::Attachment::Retry )
@@ -1836,14 +1858,19 @@ namespace gamescope
                 }
 
                 for ( size_t i = 1; i < std::size( m_Planes ); i++ )
+                {
                     m_Planes[i].Present( nullptr, frameViewport );
+                    m_IdlePlanes.SetPlane( i, nullptr );
+                }
             }
         }
 
         uint32_t exposedPlanes = 0;
         const bool directFeedback = pFrameInfo->presentation && !bNeedsFullComposite;
         const uint32_t previousContentPlane = m_uContentPlane;
-        RequestPresentationFeedback( NestedContentPlane( m_Planes, directFeedback ? &exposedPlanes : nullptr ) );
+        RequestPresentationFeedback( NestedContentPlane( m_Planes, &exposedPlanes ) );
+        m_uExposed = exposedPlanes;
+        UpdateIdleInhibit();
         if ( directFeedback )
             pFrameInfo->presentation->sampled &= exposedPlanes >> firstGuestPlane;
 
@@ -2001,12 +2028,27 @@ namespace gamescope
     {
         m_pBackend->SetRelativeMouseMode( GetToplevelSurface(), bRelative );
     }
+    void CWaylandConnector::UpdateIdleInhibit()
+    {
+        const bool inhibit = m_bVisible && m_pBackend->SupportsIdleInhibit() && m_IdlePlanes.Active( m_uExposed );
+        if ( inhibit && !m_pIdleInhibitor )
+            m_pIdleInhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor( m_pBackend->m_pIdleManager, GetToplevelSurface() );
+        else if ( !inhibit && m_pIdleInhibitor )
+            zwp_idle_inhibitor_v1_destroy( std::exchange( m_pIdleInhibitor, nullptr ) );
+    }
+
     void CWaylandConnector::SetVisible( bool bVisible )
     {
         if ( m_bVisible == bVisible )
             return;
 
         m_bVisible = bVisible;
+        if ( !m_bVisible )
+        {
+            m_IdlePlanes = {};
+            m_uExposed = 0;
+            UpdateIdleInhibit();
+        }
         force_repaint();
     }
     void CWaylandConnector::SetTitle( std::shared_ptr<std::string> pAppTitle )
@@ -2284,7 +2326,7 @@ namespace gamescope
         const auto scale = state.uFractionalScale;
         return { { WaylandScalePositionToLogical( state.nDestX, scale ), WaylandScalePositionToLogical( state.nDestY, scale ),
                    WaylandScaleToLogical( state.nDstWidth, scale ), WaylandScaleToLogical( state.nDstHeight, scale ) },
-                 state.bOpaque, IsOnOutput() };
+                 state.bOpaque, IsOnOutput(), state.partialOpaque };
     }
 
     CWaylandPlane::Attachment CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pFb, const FrameInfo_t::Layer_t *pLayer )
@@ -2636,13 +2678,18 @@ namespace gamescope
                     .nDstHeight  = int32_t( layerRect.uHeight ),
                     .eColorspace = pLayer->colorspace,
                     .pHDRMetadata = pLayer->hdr_metadata_blob,
-                    .bOpaque     = pLayer->zpos == g_zposBase || !pLayer->hasAlpha(),
+                    .bOpaque     = pLayer->isOpaque() || ( pLayer->zpos == g_zposBase && pLayer->opacity == 1.0f ),
                     .uFractionalScale = GetScale(),
                 }, viewport );
 
             if ( oState )
             {
                 oState->pBuffer = pWaylandFb->GetHostBuffer();
+                if ( !oState->bOpaque && pLayer->opacity == 1.0f && !pLayer->coverage.boxes.empty() )
+                    oState->partialOpaque = pLayer->coverage.Project( layerRect,
+                        { oState->nOutputX, oState->nOutputY, uint32_t( oState->nDstWidth ), uint32_t( oState->nDstHeight ) },
+                        WaylandScaleToLogical( oState->nDstWidth, oState->uFractionalScale ),
+                        WaylandScaleToLogical( oState->nDstHeight, oState->uFractionalScale ) );
             }
         }
 
@@ -3053,6 +3100,8 @@ namespace gamescope
         m_Selection.Shutdown();
         if ( m_pToplevelTagManager )
             xdg_toplevel_tag_manager_v1_destroy( m_pToplevelTagManager );
+        if ( m_pIdleManager )
+            zwp_idle_inhibit_manager_v1_destroy( m_pIdleManager );
     }
 
     bool CWaylandBackend::Init()
@@ -3277,6 +3326,11 @@ namespace gamescope
 
     bool CWaylandBackend::PollState()
     {
+        // A static surface can start or stop inhibiting without a repaint.
+        if ( wlserver.idle_dirty.exchange( false ) )
+            for ( auto *connector : m_Connectors )
+                connector->UpdateIdleInhibit();
+
         // The main loop checks pacing and commit queues after PollState.
         // Dispatch inside Present or a roundtrip can still need another pass.
         m_bPacingPending = true;
@@ -3894,6 +3948,13 @@ namespace gamescope
         {
             m_pTearingControlManager = (wp_tearing_control_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_tearing_control_manager_v1_interface, 1u );
         }
+        else if ( !strcmp( pInterface, zwp_idle_inhibit_manager_v1_interface.name ) && !m_pIdleManager )
+        {
+            m_pIdleManager = (zwp_idle_inhibit_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_idle_inhibit_manager_v1_interface, 1u );
+            m_uIdleManagerName = uName;
+            for ( auto *connector : m_Connectors )
+                connector->UpdateIdleInhibit();
+        }
         else if ( !strcmp( pInterface, wp_content_type_manager_v1_interface.name ) )
         {
             m_pContentTypeManager = (wp_content_type_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_content_type_manager_v1_interface, 1u );
@@ -3961,6 +4022,14 @@ namespace gamescope
 
     void CWaylandBackend::Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName )
     {
+        if ( m_pIdleManager && uName == m_uIdleManagerName )
+        {
+            auto *manager = std::exchange( m_pIdleManager, nullptr );
+            for ( auto *connector : m_Connectors )
+                connector->UpdateIdleInhibit();
+            zwp_idle_inhibit_manager_v1_destroy( manager );
+            return;
+        }
         auto it = std::ranges::find_if( m_pOutputs, [uName]( const auto &entry ) { return entry.second.uGlobalName == uName; } );
         if ( it == m_pOutputs.end() )
             return;

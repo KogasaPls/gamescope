@@ -394,6 +394,9 @@ struct FrameInfo_t
 			return DRMFormatHasAlpha( tex->drmFormat() );
 		}
 
+		gamescope::SurfaceCoverage coverage;
+		bool isOpaque() const { return opacity == 1.0f && ( coverage.full || !hasAlpha() ); }
+
 		gamescope::GuestViewport viewport;
 		uint32_t logicalWidth() const { return viewport.Active() ? viewport.destWidth : tex->width(); }
 		uint32_t logicalHeight() const { return viewport.Active() ? viewport.destHeight : tex->height(); }
@@ -477,9 +480,11 @@ struct FrameInfo_t
 		int m_nCount = 0;
 	} layers;
 
-	uint32_t VisibleFeedbackLayers( const gamescope::app_viewport::Rect &viewport ) const
+	uint32_t VisibleFeedbackLayers( const gamescope::app_viewport::Rect &viewport, uint32_t *allVisible = nullptr ) const
 	{
 		uint32_t mask = 0;
+		if ( allVisible )
+			*allVisible = 0;
 		gamescope::LayerCoverage coverage;
 		for ( int i = layers.count(); i-- > 0; )
 		{
@@ -490,10 +495,20 @@ struct FrameInfo_t
 			const auto clipped = gamescope::app_viewport::ClipPlaneToViewport( {
 				rect.nX, rect.nY, 0, 0, double( layer.tex->width() ), double( layer.tex->height() ),
 				int32_t( rect.uWidth ), int32_t( rect.uHeight ) }, viewport );
-			if ( clipped && coverage.Add( { clipped->nDestX, clipped->nDestY,
-				uint32_t( clipped->nDstWidth ), uint32_t( clipped->nDstHeight ) }, !layer.hasAlpha() && layer.opacity == 1.0f )
-				&& layer.WantsPresentation() )
-				mask |= 1u << i;
+			if ( !clipped )
+				continue;
+			const auto width = uint32_t( clipped->nDstWidth ), height = uint32_t( clipped->nDstHeight );
+			std::vector<gamescope::app_viewport::Rect> partial;
+			if ( layer.opacity == 1.0f && !layer.coverage.boxes.empty() )
+				partial = layer.coverage.Project( rect, { clipped->nDestX + viewport.nX, clipped->nDestY + viewport.nY,
+					width, height }, width, height );
+			if ( coverage.Add( { clipped->nDestX, clipped->nDestY, width, height }, layer.isOpaque(), partial ) )
+			{
+				if ( allVisible )
+					*allVisible |= 1u << i;
+				if ( layer.WantsPresentation() )
+					mask |= 1u << i;
+			}
 		}
 		return mask;
 	}

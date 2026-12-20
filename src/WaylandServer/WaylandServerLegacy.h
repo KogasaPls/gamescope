@@ -4,6 +4,7 @@
 #include "WaylandDecls.h"
 #include "SwapchainTiming.h"
 #include "../Timeline.h"
+#include "../guest_idle.hpp"
 #include <memory>
 #include <map>
 #include <optional>
@@ -64,6 +65,7 @@ struct wlserver_vk_swapchain_feedback
 struct wlserver_surface_ref
 {
 	struct wlr_surface *pSurface = nullptr;
+	gamescope::GuestIdle idle;
 };
 
 struct wlserver_commit_feedback
