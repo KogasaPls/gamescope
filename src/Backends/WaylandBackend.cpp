@@ -5187,9 +5187,12 @@ namespace gamescope
 		if ( !cv_wayland_mouse_relmotion_without_keyboard_focus && !m_bKeyboardEntered )
 			return;
 
-        wlserver_emit( [flDx = wl_fixed_to_double( fDxUnaccel ), flDy = wl_fixed_to_double( fDyUnaccel ), uFakeTime = ++m_uFakeTimestamp]
+        auto motion = RelativeMotion::FromWayland( uTimeHi, uTimeLo,
+            wl_fixed_to_double( fDx ), wl_fixed_to_double( fDy ),
+            wl_fixed_to_double( fDxUnaccel ), wl_fixed_to_double( fDyUnaccel ) );
+        wlserver_emit( [motion, uFakeTime = ++m_uFakeTimestamp]
         {
-            wlserver_mousemotion( flDx, flDy, uFakeTime );
+            wlserver_mousemotion( motion.rawDx, motion.rawDy, uFakeTime, motion );
         } );
     }
 
