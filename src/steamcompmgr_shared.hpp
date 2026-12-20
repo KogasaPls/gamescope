@@ -7,6 +7,7 @@
 #include <wlr/util/box.h>
 
 #include "xwayland_ctx.hpp"
+#include "xdg_focus.hpp"
 #include "Timeline.h"
 #include "gamescope-control-protocol.h"
 
@@ -74,10 +75,14 @@ struct wlserver_xdg_surface_info
 	struct wl_listener unmap;
 	struct wl_listener destroy;
 
+	// Written only on the Wayland thread. Snapshot before comparing windows.
+	uint64_t mapOrder = 0;
+	struct wl_listener set_title;
+	struct wl_listener set_app_id;
+	struct wl_listener set_parent;
 	bool bToplevelListeners = false;
 	struct wl_listener request_maximize;
 	struct wl_listener request_fullscreen;
-	struct wl_listener toplevel_destroy;
 };
 
 
@@ -110,6 +115,7 @@ struct steamcompmgr_xdg_win_t
 	uint32_t id;
 
 	struct wlserver_xdg_surface_info surface;
+	gamescope::xdg::Focus focus;
 };
 
 struct Rect
@@ -234,6 +240,11 @@ struct steamcompmgr_win_t {
 			return;
 
 		XRaiseWindow(xwayland().ctx->dpy, xwayland().id);
+	}
+
+	const gamescope::xdg::Focus *NativeFocus() const
+	{
+		return type == steamcompmgr_win_type_t::XDG ? &xdg().focus : nullptr;
 	}
 
 	bool IsMapped() const

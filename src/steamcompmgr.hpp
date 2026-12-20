@@ -135,7 +135,7 @@ extern GamescopeUpscaleFilter g_eWantedUpscaler;
 extern int g_nActiveUpscaleSharpness;
 
 extern uint32_t inputCounter;
-extern uint64_t g_lastWinSeq;
+extern std::atomic<uint64_t> g_lastWinSeq;
 
 void nudge_steamcompmgr( void );
 void MakeFocusDirty();
