@@ -24,6 +24,7 @@
 #include "vulkan_include.h"
 
 #include "steamcompmgr_shared.hpp"
+#include "relative_motion.hpp"
 
 #if HAVE_DRM
 #define HAVE_SESSION 1
@@ -326,7 +327,7 @@ struct ClientCursorImage_t
 // Both may be called from any thread. Serial 0 means use XFixes.
 uint64_t wlserver_client_cursor_serial();
 ClientCursorImage_t wlserver_client_cursor_image();
-void wlserver_mousemotion( double x, double y, uint32_t time );
+void wlserver_mousemotion( double x, double y, uint32_t time, std::optional<gamescope::RelativeMotion> relative = std::nullopt );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
 void wlserver_mousebutton( int button, bool press, uint32_t time );

@@ -429,20 +429,14 @@ static void wlserver_handle_key(struct wl_listener *listener, void *data)
 	bump_input_counter();
 }
 
-static void wlserver_perform_rel_pointer_motion(double unaccel_dx, double unaccel_dy)
-{
-	assert( wlserver_is_command_thread() );
-
-	wlr_relative_pointer_manager_v1_send_relative_motion( wlserver.relative_pointer_manager, wlserver.wlr.seat, 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
-}
-
 static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *data)
 {
 	struct wlr_pointer_motion_event *event = (struct wlr_pointer_motion_event *) data;
 
 	wlserver.physical_cursor_move = true;
 
-	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
+	wlserver_mousemotion( event->unaccel_dx, event->unaccel_dy, event->time_msec,
+		gamescope::RelativeMotion{ uint64_t( event->time_msec ) * 1000, event->delta_x, event->delta_y, event->unaccel_dx, event->unaccel_dy } );
 }
 
 void wlserver_open_steam_menu( bool qam )
@@ -4175,14 +4169,20 @@ static bool wlserver_apply_constraint( double *dx, double *dy )
 	return true;
 }
 
-void wlserver_mousemotion( double dx, double dy, uint32_t time )
+void wlserver_mousemotion( double dx, double dy, uint32_t time, std::optional<gamescope::RelativeMotion> relative )
 {
 	assert( wlserver_is_command_thread() );
 
+	// Synthetic sources may have only one delta and an event sequence.
+	if ( !relative )
+		relative = gamescope::RelativeMotion{ get_time_in_nanos() / 1000, dx, dy, dx, dy };
+	const auto motion = relative->Scaled( g_mouseSensitivity );
+	wlr_relative_pointer_manager_v1_send_relative_motion( wlserver.relative_pointer_manager, wlserver.wlr.seat,
+		motion.timeUsec, motion.dx, motion.dy, motion.rawDx, motion.rawDy );
+
+	// The source still decides how the visible pointer moves.
 	dx *= g_mouseSensitivity;
 	dy *= g_mouseSensitivity;
-
-	wlserver_perform_rel_pointer_motion( dx, dy );
 
 	if ( !wlserver_apply_constraint( &dx, &dy ) )
 	{
