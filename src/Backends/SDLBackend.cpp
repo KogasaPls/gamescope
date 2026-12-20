@@ -1016,7 +1016,7 @@ namespace gamescope
 								pCursorInfo->uWidth * sizeof(uint32_t),
 								0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
 
-							m_pCursor = SDL_CreateColorCursor( m_pCursorSurface, pCursorInfo->uXHotspot, pCursorInfo->uYHotspot );
+							m_pCursor = SDL_CreateColorCursor( m_pCursorSurface, pCursorInfo->nXHotspot, pCursorInfo->nYHotspot );
 						}
 
 						SDL_SetCursor( m_pCursor );

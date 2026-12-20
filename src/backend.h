@@ -268,8 +268,8 @@ namespace gamescope
             std::vector<uint32_t> pPixels;
             uint32_t uWidth;
             uint32_t uHeight;
-            uint32_t uXHotspot;
-            uint32_t uYHotspot;
+            int32_t nXHotspot;
+            int32_t nYHotspot;
         };
 
         virtual void SetCursorImage( std::shared_ptr<CursorInfo> info ) = 0;
