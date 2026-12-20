@@ -29,6 +29,17 @@
     it.
   </description>
 
+  <interface name="gamescope_hdr_offer_v1" version="1">
+    <description summary="HDR formats available to a newly created surface">
+      Binding produces one snapshot of the compositor's client HDR policy.
+      This describes accepted content, independent of current output encoding.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <event name="offer">
+      <arg name="enabled" type="uint" summary="one when HDR formats are allowed, zero otherwise"/>
+    </event>
+  </interface>
+
   <interface name="gamescope_swapchain_factory_v2" version="3">
     <request name="destroy" type="destructor"></request>
 

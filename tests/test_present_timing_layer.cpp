@@ -1338,6 +1338,41 @@ TEST_CASE("A timed present round-trips through the gamescope protocol", "[presen
   wl_surface_destroy(appSurface);
 }
 
+namespace {
+// The instance probes the default display before the application supplies
+// its surface. Give the two connections independent versions and HDR offers.
+struct NativeSurfaceFixture {
+  WaylandTestServer instancePeer;
+  WaylandTestServer peer;
+  VkInstance instance;
+  vkroots::VkInstanceDispatch dispatch;
+  vkroots::VkPhysicalDeviceDispatch physical;
+  wl_surface *appSurface;
+  VkSurfaceKHR surface{};
+
+  NativeSurfaceFixture(uint32_t version, std::optional<bool> offer = {}, bool disable = false)
+    : instancePeer(true, 3, !offer.value_or(false)), peer(true, version, offer),
+      instance(fakeHandle<VkInstance>(2001)), dispatch(getSurfaceProc, instance, nullptr),
+      physical(VK_NULL_HANDLE, &dispatch), appSurface(peer.CreateSurface()) {
+    using namespace GamescopeWSILayer;
+    GamescopeInstanceData state{.display = instancePeer.display, .swapchainFactoryVersion = 3};
+    if (disable)
+      state.flags |= GamescopeLayerClient::Flag::DisableHDR;
+    REQUIRE(gamescopeInstances.create(instance, std::move(state)));
+    VkWaylandSurfaceCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = peer.display, .surface = appSurface};
+    surfaceResult = VK_SUCCESS;
+    REQUIRE(VkInstanceOverrides::CreateWaylandSurfaceKHR(dispatch, instance, &info, nullptr, &surface) == VK_SUCCESS);
+  }
+
+  ~NativeSurfaceFixture() {
+    GamescopeWSILayer::VkInstanceOverrides::DestroySurfaceKHR(dispatch, instance, surface, nullptr);
+    wl_surface_destroy(appSurface);
+    GamescopeWSILayer::gamescopeInstances.erase(instance);
+  }
+};
+}
+
 TEST_CASE("Wayland feedback follows the application surface commit", "[present_timing_layer][wayland_feedback]") {
   using namespace GamescopeWSILayer;
   uint32_t version = 3;
@@ -1348,21 +1383,10 @@ TEST_CASE("Wayland feedback follows the application surface commit", "[present_t
   SECTION("Application connected to an older server") { version = 1; }
   SECTION("Driver dependency missing") { driver.khr = false; }
 
-  WaylandTestServer instancePeer(true, 3);
-  WaylandTestServer peer(true, version);
-  const auto instance = fakeHandle<VkInstance>(2001);
-  REQUIRE(gamescopeInstances.create(instance, GamescopeInstanceData{.display = instancePeer.display, .swapchainFactoryVersion = 3}));
-  vkroots::VkInstanceDispatch dispatch(getSurfaceProc, instance, nullptr);
-  vkroots::VkPhysicalDeviceDispatch physical(VK_NULL_HANDLE, &dispatch);
-  auto *appSurface = peer.CreateSurface();
-  VkWaylandSurfaceCreateInfoKHR surfaceInfo{.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
-    .display = peer.display, .surface = appSurface};
-  VkSurfaceKHR surface{};
-  surfaceResult = VK_SUCCESS;
-  REQUIRE(VkInstanceOverrides::CreateWaylandSurfaceKHR(dispatch, instance, &surfaceInfo, nullptr, &surface) == VK_SUCCESS);
-  defer(gamescopeInstances.erase(instance));
-  defer(wl_surface_destroy(appSurface));
-  defer(VkInstanceOverrides::DestroySurfaceKHR(dispatch, instance, surface, nullptr));
+  NativeSurfaceFixture fixture(version);
+  auto &peer = fixture.peer;
+  auto &physical = fixture.physical;
+  auto surface = fixture.surface;
   VkPhysicalDeviceSurfaceInfo2KHR query{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .surface = surface};
   VkPresentTimingSurfaceCapabilitiesEXT timing{.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
   VkSurfaceCapabilities2KHR caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &timing};
@@ -1398,14 +1422,14 @@ TEST_CASE("Wayland feedback follows the application surface commit", "[present_t
   inspectPresent = [&](const VkPresentInfoKHR *driverInfo) {
     CHECK_FALSE(vkroots::FindInChain<VkPresentTimingsInfoEXT>(driverInfo));
     if (presentCalls + 1 != failPresent)
-      wl_surface_commit(appSurface);
+      wl_surface_commit(fixture.appSurface);
   };
   defer(inspectPresent = nullptr);
   for (image = 0; image < 3; ++image)
     REQUIRE(VkDeviceOverrides::QueuePresentKHR(queue, VK_NULL_HANDLE, &info) == VK_SUCCESS);
   peer.Sync();
-  instancePeer.Sync();
-  CHECK(instancePeer.TimingRequests().empty());
+  fixture.instancePeer.Sync();
+  CHECK(fixture.instancePeer.TimingRequests().empty());
   auto sent = peer.TimingRequests();
   std::vector<uint64_t> commits;
   peer.Run([&] { commits = peer.committedSerials; });
@@ -1492,4 +1516,23 @@ TEST_CASE("Wayland feedback follows the application surface commit", "[present_t
     CHECK(VkDeviceOverrides::GetPastPresentationTimingEXT(device, VK_NULL_HANDLE, &first.info, &first.properties) == VK_SUCCESS);
     CHECK(first.stage.time == 80);
   }
+}
+
+TEST_CASE("Native HDR formats follow the surface display and client policy", "[present_timing_layer][wayland_hdr]") {
+  using namespace GamescopeWSILayer;
+  std::optional<bool> offer = true;
+  bool disable = false;
+  SECTION("Enabled") {}
+  SECTION("Disabled") { offer = false; }
+  SECTION("Legacy compositor") { offer.reset(); }
+  SECTION("Client opt-out") { disable = true; }
+  NativeSurfaceFixture fixture(3, offer, disable);
+  auto &physical = fixture.physical;
+  auto surface = fixture.surface;
+  uint32_t count = 0;
+  REQUIRE(VkInstanceOverrides::GetPhysicalDeviceSurfaceFormatsKHR(physical, VK_NULL_HANDLE, surface, &count, nullptr) == VK_SUCCESS);
+  std::vector<VkSurfaceFormatKHR> formats(count);
+  REQUIRE(VkInstanceOverrides::GetPhysicalDeviceSurfaceFormatsKHR(physical, VK_NULL_HANDLE, surface, &count, formats.data()) == VK_SUCCESS);
+  CHECK(std::ranges::any_of(formats, [](auto f) { return f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; })
+        == (offer.value_or(false) && !disable));
 }

@@ -70,6 +70,7 @@ struct wlserver_commit_feedback
 {
 	std::vector<wlserver_presentation_feedback_ref> feedbacks;
 	gamescope::PresentTiming timing;
+	std::shared_ptr<wlserver_vk_swapchain_feedback> childSwapchain;
 
 	bool Pending() const { return !feedbacks.empty() || timing.HasFeedback(); }
 	void Discard();
@@ -115,6 +116,10 @@ struct wlserver_wl_surface_info
 	struct wl_listener destroy;
 
 	std::shared_ptr<wlserver_vk_swapchain_feedback> swapchain_feedback = {};
+	wl_resource *feedbackOwner = nullptr;
+	// The image currently applied to a synchronized child may belong to
+	// the previous swapchain even after a new one has advertised its format.
+	std::shared_ptr<wlserver_vk_swapchain_feedback> childSwapchain;
 	std::optional<VkPresentModeKHR> oCurrentPresentMode;
 
 	// wlroots can cache several submitted states before applying the first one.

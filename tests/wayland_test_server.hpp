@@ -44,7 +44,10 @@ struct WaylandTestServer {
   unsigned factories = 0;
   unsigned surfaces = 0;
 
-  explicit WaylandTestServer(bool compositor = true, uint32_t factoryVersion = 2) {
+  std::optional<bool> hdrOffer;
+
+  explicit WaylandTestServer(bool compositor = true, uint32_t factoryVersion = 2, std::optional<bool> hdr = {})
+    : hdrOffer(hdr) {
     REQUIRE(server);
     REQUIRE(wakeFd >= 0);
     int sockets[2];
@@ -112,6 +115,16 @@ struct WaylandTestServer {
         });
         wl_resource_post_event(resource, 0, 0u);
       }));
+    if (hdrOffer.has_value())
+      REQUIRE(wl_global_create(server, &gamescope_hdr_offer_v1_interface, 1, this,
+        [](wl_client *client, void *data, uint32_t version, uint32_t id) {
+          auto *resource = wl_resource_create(client, &gamescope_hdr_offer_v1_interface, version, id);
+          static const struct gamescope_hdr_offer_v1_interface impl = {
+            .destroy = [](wl_client *, wl_resource *r) { wl_resource_destroy(r); },
+          };
+          wl_resource_set_implementation(resource, &impl, nullptr, nullptr);
+          gamescope_hdr_offer_v1_send_offer(resource, *static_cast<WaylandTestServer *>(data)->hdrOffer);
+        }));
     wakeSource = wl_event_loop_add_fd(wl_display_get_event_loop(server), wakeFd, WL_EVENT_READABLE,
       [](int fd, uint32_t, void *data) {
         uint64_t value;

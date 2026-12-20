@@ -120,6 +120,7 @@ static std::atomic<bool> g_bShutdownWLServer{ false };
 static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info *surf, struct wlr_surface *wlr_surf, bool override );
 wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
 
+static wlr_surface *surface_tree_root( wlr_surface *surface );
 static void wlserver_update_cursor_constraint();
 static void handle_pointer_constraint(struct wl_listener *listener, void *data);
 static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint = true );
@@ -193,7 +194,8 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf, 
 	auto wl_surf = get_wl_surface_info( surf );
 
 	auto feedback = take_commit_feedback( wl_surf );
-	const auto& pFeedback = wlserver_surface_swapchain_feedback(surf);
+	const auto &pFeedback = !wl_surf->x11_surface && !wl_surf->xdg_surface && surface_tree_root( surf ) != surf
+		? feedback.childSwapchain : wlserver_surface_swapchain_feedback( surf );
 
 	if ( sync.acquire && cv_drm_debug_syncobj_force_wait_on_commit && !sync.acquire->Wait() )
 		wl_log.errorf( "drmSyncobjWait failed!" );
@@ -419,6 +421,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	if ( tex == NULL )
 	{
 		surface->pChildReleasePoint.reset();
+		surface->childSwapchain.reset();
 		surface->childPresentation.reset();
 		take_commit_feedback( surface ).Discard();
 		return;
@@ -447,6 +450,9 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	{
 		// The surface tree may paint this image again after the host releases it.
 		surface->pChildReleasePoint = entry.pReleasePoint;
+		// A frame callback or viewport change can reuse the old image.
+		if ( attached )
+			surface->childSwapchain = std::move( entry.feedback );
 		auto root = wlserver_surface_get_ref( surface_tree_root( wlr_surface ) );
 		std::shared_ptr<wlserver_child_presentation> presentation;
 		if ( !entry.presentation_feedbacks.empty() || entry.present_timing.HasFeedback() )
@@ -885,6 +891,12 @@ static void handle_client_commit( wl_listener *listener, void * )
 	if ( info->frameLogSurface && ( state.committed & WLR_SURFACE_STATE_BUFFER ) && state.buffer )
 		fprintf( s_GuestFrameLog.get(), "%u,%" PRIu64 ",%" PRIu64 "\n", info->frameLogSurface,
 			guest_frame_id( info->frameLogSurface, state.seq ), get_time_in_nanos() );
+
+	// Capture the offer at client commit, before wlroots can cache this
+	// image behind its parent or another swapchain can replace its metadata.
+	if ( !info->x11_surface && !info->xdg_surface && info->swapchain_feedback &&
+	     ( state.committed & WLR_SURFACE_STATE_BUFFER ) && state.buffer )
+		info->PendingFeedback().childSwapchain = info->swapchain_feedback;
 
 	// Children are read straight from the surface tree, including during
 	// unrelated repaints. Keep the previous state current until admission.
@@ -1354,6 +1366,11 @@ static void gamescope_swapchain_handle_resource_destroy( struct wl_resource *res
 	{
 		gamescope_swapchain_destroy_co( resource );
 		std::erase(wl_surface_info->gamescope_swapchains, resource);
+		if ( wl_surface_info->feedbackOwner == resource )
+		{
+			wl_surface_info->feedbackOwner = nullptr;
+			wl_surface_info->swapchain_feedback.reset();
+		}
 		// An armed request is surface state and must not pace the next swapchain.
 		for ( auto &[seq, feedback] : wl_surface_info->feedbackByCommit )
 		{
@@ -1389,7 +1406,8 @@ static void gamescope_swapchain_swapchain_feedback( struct wl_client *client, st
 	wlserver_wl_surface_info *wl_info = (wlserver_wl_surface_info *)wl_resource_get_user_data( resource );
 	if ( wl_info )
 	{
-		wl_info->swapchain_feedback = std::make_unique<wlserver_vk_swapchain_feedback>(wlserver_vk_swapchain_feedback{
+		wl_info->feedbackOwner = resource;
+		wl_info->swapchain_feedback = std::make_shared<wlserver_vk_swapchain_feedback>(wlserver_vk_swapchain_feedback{
 			.image_count = image_count,
 			.vk_format = VkFormat(vk_format),
 			.vk_colorspace = VkColorSpaceKHR(vk_colorspace),
@@ -1420,7 +1438,7 @@ static void gamescope_swapchain_set_hdr_metadata( struct wl_client *client, stru
 
 	if ( wl_info )
 	{
-		if ( !wl_info->swapchain_feedback ) {
+		if ( !wl_info->swapchain_feedback || wl_info->feedbackOwner != resource ) {
 			wl_log.errorf("set_hdr_metadata with no swapchain_feedback.");
 			return;
 		}
@@ -1449,7 +1467,10 @@ static void gamescope_swapchain_set_hdr_metadata( struct wl_client *client, stru
 		infoframe.max_cll = max_cll;
 		infoframe.max_fall = max_fall;
 
-		wl_info->swapchain_feedback->hdr_metadata_blob = GetBackend()->CreateBackendBlob( metadata );
+		// Already submitted images keep their original mastering data.
+		auto updated = std::make_shared<wlserver_vk_swapchain_feedback>( *wl_info->swapchain_feedback );
+		updated->hdr_metadata_blob = GetBackend()->CreateBackendBlob( metadata );
+		wl_info->swapchain_feedback = std::move( updated );
 	}
 }
 
@@ -1577,8 +1598,33 @@ static void gamescope_swapchain_factory_v2_bind( struct wl_client *client, void 
 	wl_resource_set_implementation( resource, &gamescope_swapchain_factory_v2_impl, NULL, NULL );
 }
 
+// The compositor samples the backend on its own thread before child startup
+// and on output changes. A Wayland bind must not walk its live connectors.
+static std::atomic<bool> s_bHDROffer{ false };
+
+void wlserver_set_hdr_offer( bool enabled )
+{
+	s_bHDROffer = enabled;
+}
+
+static void gamescope_hdr_offer_bind( wl_client *client, void *, uint32_t version, uint32_t id )
+{
+	static const struct gamescope_hdr_offer_v1_interface impl = {
+		.destroy = []( wl_client *, wl_resource *resource ) { wl_resource_destroy( resource ); },
+	};
+	wl_resource *resource = wl_resource_create( client, &gamescope_hdr_offer_v1_interface, version, id );
+	if ( !resource )
+	{
+		wl_client_post_no_memory( client );
+		return;
+	}
+	wl_resource_set_implementation( resource, &impl, nullptr, nullptr );
+	gamescope_hdr_offer_v1_send_offer( resource, s_bHDROffer.load() );
+}
+
 static void create_gamescope_swapchain_factory_v2( void )
 {
+	wl_global_create( wlserver.display, &gamescope_hdr_offer_v1_interface, 1, nullptr, gamescope_hdr_offer_bind );
 	uint32_t version = 3;
 	wl_global_create( wlserver.display, &gamescope_swapchain_factory_v2_interface, version, NULL, gamescope_swapchain_factory_v2_bind );
 }
