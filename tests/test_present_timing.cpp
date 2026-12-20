@@ -313,3 +313,23 @@ TEST_CASE("Present timing feedback carries current property counters", "[present
   REQUIRE(properties.timingPropertiesCounter == 1);
   REQUIRE(properties.timeDomainsCounter == 1);
 }
+
+TEST_CASE("Legacy feedback on a shared timing slot is delivered at most once", "[present_timing]") {
+  GamescopeWSILayer::PresentTimingQueue queue;
+  REQUIRE(queue.setSize(3) == VK_SUCCESS);
+  auto reserve = [&] { return *queue.reserve(1, 0, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, VkPresentTimeGOOGLE{9, 20}); };
+  auto dropped = reserve();
+  auto canceled = reserve();
+  auto shown = reserve();
+  queue.cancel(canceled);
+  CHECK_FALSE(queue.complete(dropped, 0, 0, 0));
+  CHECK_FALSE(queue.complete(canceled, 1, 2, 30));
+  auto legacy = queue.complete(shown, 1, 2, 30);
+  REQUIRE(legacy);
+  CHECK(legacy->presentID == 9);
+  CHECK(legacy->desiredPresentTime == 20);
+  CHECK(legacy->actualPresentTime == 30);
+  CHECK(legacy->earliestPresentTime == 30);
+  CHECK(legacy->presentMargin == 0);
+  CHECK_FALSE(queue.complete(shown, 1, 2, 30));
+}
