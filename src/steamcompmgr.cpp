@@ -1242,6 +1242,7 @@ bool gamescope::hdr_offer::CurrentOffer( IBackend &backend )
 
 static void set_client_hdr_feedback( xwayland_ctx_t *ctx, bool offer )
 {
+	wlserver_set_hdr_offer( offer );
 	long value = offer ? 1 : 0;
 	XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.gamescopeHDROutputFeedback,
 		XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<unsigned char *>( &value ), 1 );
@@ -2763,10 +2764,11 @@ wlserver_vk_swapchain_feedback* steamcompmgr_get_base_layer_swapchain_feedback()
 	if ( pFocus->HeldCommits[ HELD_COMMIT_BASE ] == nullptr )
 		return nullptr;
 
-	if ( !pFocus->HeldCommits[ HELD_COMMIT_BASE ]->feedback )
-		return nullptr;
-
-	return &(*pFocus->HeldCommits[ HELD_COMMIT_BASE ]->feedback);
+	auto &base = pFocus->HeldCommits[ HELD_COMMIT_BASE ];
+	auto *window = pFocus->focusWindow;
+	if ( window && window->seq == base->win_seq && window->childHDR && !ColorspaceIsHDR( base->colorspace() ) )
+		return window->childHDR.get();
+	return base->feedback ? &*base->feedback : nullptr;
 }
 
 gamescope::ConVar<bool> cv_paint_debug_pause_base_plane( "paint_debug_pause_base_plane", false, "Pause updates to the base plane." );
@@ -2957,11 +2959,13 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->surface = wlserver_surface_get_ref( surface );
 	layer->filter = parentLayer->filter;
 
+	auto *pInfo = get_wl_surface_info( surface );
+	const auto *feedback = pInfo ? pInfo->childSwapchain.get() : nullptr;
 	if ( pTex->isYcbcr() )
 		layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
 	else
 		layer->colorspace = VkColorSpaceToGamescopeAppTextureColorSpace(
-			pTex->format(), VK_COLOR_SPACE_SRGB_NONLINEAR_KHR );
+			pTex->format(), feedback ? feedback->vk_colorspace : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR );
 
 	const float scaleX = parentLayer->scale.x != 0.0f ? parentLayer->scale.x : 1.0f;
 	const float scaleY = parentLayer->scale.y != 0.0f ? parentLayer->scale.y : 1.0f;
@@ -2975,10 +2979,10 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->blackBorder = false;
 	layer->applyColorMgmt = parentLayer->applyColorMgmt;
 	layer->ctm = nullptr;
-	layer->hdr_metadata_blob = nullptr;
+	layer->hdr_metadata_blob = feedback ? feedback->hdr_metadata_blob : nullptr;
 	layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
 
-	if ( wlserver_wl_surface_info *pInfo = get_wl_surface_info( surface ) )
+	if ( pInfo )
 	{
 		layer->acquirePoint = pInfo->pLastAcquirePoint;
 		layer->producerRelease = pInfo->pChildReleasePoint;
@@ -10197,9 +10201,30 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 	}
 }
 
+// Pick the topmost mapped HDR child on the Wayland thread. The compositor
+// can make its output decision from this snapshot without reading wlroots.
+static void update_child_hdr( steamcompmgr_win_t *win, wlr_surface *root )
+{
+	win->childHDR.reset();
+	auto inspect = []( wlr_surface *surface, int, int, void *data )
+	{
+		auto *info = get_wl_surface_info( surface );
+		if ( !info || !surface->mapped || !info->childSwapchain )
+			return;
+		const auto &feedback = info->childSwapchain;
+		if ( ColorspaceIsHDR( VkColorSpaceToGamescopeAppTextureColorSpace( feedback->vk_format, feedback->vk_colorspace ) ) )
+			static_cast<steamcompmgr_win_t *>( data )->childHDR = feedback;
+	};
+	if ( auto *xdg = wlr_xdg_surface_try_from_wlr_surface( root ) )
+		wlr_xdg_surface_for_each_surface( xdg, inspect, win );
+	else
+		wlr_surface_for_each_surface( root, inspect, win );
+}
+
 static void collect_child_commits( std::vector<NonToplevelCommit_t> &queue )
 {
 	assert( wlserver_is_command_thread() );
+	wlr_surface *lastRoot = nullptr;
 	for ( auto &entry : queue )
 	{
 		if ( auto *win = surface_tree_window( entry.root ) )
@@ -10211,6 +10236,11 @@ static void collect_child_commits( std::vector<NonToplevelCommit_t> &queue )
 			}
 			win->receivedDoneCommit = true;
 			win->childCommitCount++;
+			if ( lastRoot != entry.root->pSurface )
+			{
+				lastRoot = entry.root->pSurface;
+				update_child_hdr( win, lastRoot );
+			}
 			for ( auto &[key, focus] : g_VirtualConnectorFocuses )
 			{
 				const auto layer = focus.LayerFor( win );
@@ -12104,7 +12134,7 @@ steamcompmgr_main(int argc, char **argv)
 				for ( steamcompmgr_win_t *pWin : GetGlobalPossibleFocusWindows() )
 				{
 					commit_t *pCommit = get_window_last_done_commit_peek( pWin );
-					if ( pCommit && ColorspaceIsHDR( pCommit->colorspace() ) )
+					if ( pWin->childHDR || ( pCommit && ColorspaceIsHDR( pCommit->colorspace() ) ) )
 					{
 						bOutputHDRActive = true;
 						break;
@@ -12349,8 +12379,11 @@ steamcompmgr_main(int argc, char **argv)
 			if ( pCurrentFocus && pCurrentFocus->HeldCommits[HELD_COMMIT_BASE] != nullptr )
 			{
 				current_app_colorspace = pCurrentFocus->HeldCommits[HELD_COMMIT_BASE]->colorspace();
-				if (pCurrentFocus->HeldCommits[HELD_COMMIT_BASE]->feedback)
-					app_hdr_metadata = pCurrentFocus->HeldCommits[HELD_COMMIT_BASE]->feedback->hdr_metadata_blob;
+				if ( const auto *feedback = steamcompmgr_get_base_layer_swapchain_feedback() )
+				{
+					current_app_colorspace = VkColorSpaceToGamescopeAppTextureColorSpace( feedback->vk_format, feedback->vk_colorspace );
+					app_hdr_metadata = feedback->hdr_metadata_blob;
+				}
 			}
 
 			bool app_wants_hdr = ColorspaceIsHDR( current_app_colorspace );

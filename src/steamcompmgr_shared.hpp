@@ -193,6 +193,7 @@ struct steamcompmgr_win_t {
 	bool pendingChildFrameCallback = false;
 	// Subsurface and popup commits, maps and unmaps, which create no commit_t.
 	uint64_t childCommitCount = 0;
+	std::shared_ptr<wlserver_vk_swapchain_feedback> childHDR;
 
 	std::shared_ptr<std::string> engineName;
 
