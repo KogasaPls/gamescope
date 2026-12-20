@@ -179,12 +179,31 @@ vec4 sampleBilinear(sampler2D tex, vec2 coord, uint colorspace, bool unnormalize
     return mix(temp1, temp0, filterWeight.y);
 }
 
+bool layerCoordinates(inout vec2 coord, vec2 texSize, uint idx) {
+    coord = (coord + u_offset[idx]) * u_scale[idx];
+#ifdef HAS_GUEST_VIEWPORT
+    GuestViewport view = u_viewport[idx];
+    if (view.dest.x > 0) {
+        vec2 uv = coord / vec2(view.dest);
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))
+            return false;
+
+        vec2 size = view.source.zw;
+        // Sampling a stretched crop must not pull adjacent texels into its edges.
+        vec2 inset = min(vec2(0.5), vec2(0.5) / abs(size));
+        vec2 pos = view.swapXY != 0 ? uv.yx : uv;
+        coord = view.source.xy + clamp(pos, inset, 1.0 - inset) * size;
+        return true;
+    }
+#endif
+    return all(greaterThanEqual(coord, vec2(0.0))) && all(lessThan(coord, texSize));
+}
+
 vec4 sampleLayerEx(sampler2D layerSampler, uint offsetLayerIdx, uint colorspaceLayerIdx, vec2 uv, bool unnormalized) {
-    vec2 coord = ((uv + u_offset[offsetLayerIdx]) * u_scale[offsetLayerIdx]);
+    vec2 coord = uv;
     vec2 texSize = textureSize(layerSampler, 0);
 
-    if (coord.x < 0.0f       || coord.y < 0.0f ||
-        coord.x >= texSize.x || coord.y >= texSize.y) {
+    if (!layerCoordinates(coord, texSize, offsetLayerIdx)) {
         float border = (u_borderMask & (1u << offsetLayerIdx)) != 0 ? 1.0f : 0.0f;
 
         if (checkDebugFlag(compositedebug_PlaneBorders))

@@ -1,3 +1,5 @@
+#include "guest_viewport.h"
+
 layout(binding = 0, scalar)
 uniform layers_t {
     vec2 u_scale[VKR_MAX_LAYERS];
@@ -18,5 +20,6 @@ uniform layers_t {
     float u_itmTargetNits;
 
     uint u_rotation;
+    GuestViewport u_viewport[VKR_MAX_LAYERS];
 };
 

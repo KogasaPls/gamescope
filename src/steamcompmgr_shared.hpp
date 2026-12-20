@@ -66,8 +66,6 @@ struct wlserver_xdg_surface_info
 	std::atomic<int32_t> nLayerY = { 0 };
 	std::atomic<int32_t> nSurfaceWidth = { 0 };
 	std::atomic<int32_t> nSurfaceHeight = { 0 };
-	std::atomic<int32_t> nBufferWidth = { 0 };
-	std::atomic<int32_t> nBufferHeight = { 0 };
 
 	struct wl_list link;
 
