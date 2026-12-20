@@ -62,6 +62,7 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 	uint64_t commitID = 0;
 	uint64_t guestFrameId = 0;
 	gamescope::GuestViewport viewport;
+	gamescope::SurfaceCoverage coverage;
 	bool done = false;
 	bool waitsForAllPlanes = false;
 	std::shared_ptr<gamescope::CReleaseTimelinePoint> producerRelease;

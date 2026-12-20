@@ -25,6 +25,7 @@
 
 #include "steamcompmgr_shared.hpp"
 #include "guest_viewport.hpp"
+#include "Utils/LayerCoverage.h"
 #include "guest_cursor.hpp"
 #include "relative_motion.hpp"
 
@@ -57,6 +58,7 @@ struct ResListEntry_t {
 	std::vector<pixman_box32_t> damage;
 	uint64_t guestFrameId = 0;
 	gamescope::GuestViewport viewport;
+	gamescope::SurfaceCoverage coverage;
 };
 
 // A commit for a surface that is not a toplevel. These are composited as part
@@ -261,6 +263,8 @@ struct wlserver_t {
 	// the flags before asking for a consistent snapshot of the surface tree.
 	std::atomic<bool> xdg_dirty = false;
 	std::atomic<bool> xdg_metadata_dirty = false;
+	std::atomic<bool> idle_dirty = false;
+	struct wl_listener new_idle_inhibitor{};
 	std::atomic<bool> surface_commits_pending = false;
 	std::vector<std::shared_ptr<steamcompmgr_win_t>> xdg_wins;
 	std::vector<ResListEntry_t> xdg_commit_queue;
