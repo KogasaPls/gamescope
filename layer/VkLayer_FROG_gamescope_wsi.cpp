@@ -593,7 +593,10 @@ namespace GamescopeWSILayer {
       gamescopeSwapchainFactory{nullptr, gamescope_swapchain_factory_v2_destroy};
     std::shared_ptr<GamescopeLimiterState> limiterState;
 
-    static GamescopeWaylandObjects get(wl_display *display) {
+    uint32_t hdrOfferName = 0;
+    bool hdrOutput = false;
+
+    static GamescopeWaylandObjects get(wl_display *display, bool queryHDR = false) {
       GamescopeWaylandObjects waylandObjects;
       waylandObjects.queue.reset(wl_display_create_queue(display));
       if (!waylandObjects.queue)
@@ -609,8 +612,22 @@ namespace GamescopeWSILayer {
         return {};
       defer(wl_registry_destroy(registry));
       wl_registry_add_listener(registry, &s_registryListener, &waylandObjects);
-      if (wl_display_dispatch_queue(display, waylandObjects.queue.get()) < 0 ||
-          wl_display_roundtrip_queue(display, waylandObjects.queue.get()) < 0)
+      // Finish the registry before binding the optional one-shot HDR offer.
+      if (wl_display_roundtrip_queue(display, waylandObjects.queue.get()) < 0)
+        return {};
+      std::unique_ptr<gamescope_hdr_offer_v1, decltype(&gamescope_hdr_offer_v1_destroy)> offer{nullptr, gamescope_hdr_offer_v1_destroy};
+      if (queryHDR && waylandObjects.hdrOfferName) {
+        offer.reset(static_cast<gamescope_hdr_offer_v1 *>(wl_registry_bind(registry, waylandObjects.hdrOfferName,
+          &gamescope_hdr_offer_v1_interface, 1)));
+        static const gamescope_hdr_offer_v1_listener listener = {
+          .offer = [](void *data, gamescope_hdr_offer_v1 *, uint32_t enabled) {
+            *static_cast<bool *>(data) = enabled != 0;
+          },
+        };
+        if (offer)
+          gamescope_hdr_offer_v1_add_listener(offer.get(), &listener, &waylandObjects.hdrOutput);
+      }
+      if (wl_display_roundtrip_queue(display, waylandObjects.queue.get()) < 0)
         return {};
       return waylandObjects;
     }
@@ -634,6 +651,8 @@ namespace GamescopeWSILayer {
       } else if (interface == "gamescope_swapchain_factory_v2"sv) {
         objects->gamescopeSwapchainFactory.reset(reinterpret_cast<gamescope_swapchain_factory_v2 *>(
           wl_registry_bind(registry, name, &gamescope_swapchain_factory_v2_interface, std::min(version, uint32_t(gamescope_swapchain_factory_v2_interface.version)))));
+      } else if (interface == "gamescope_hdr_offer_v1"sv) {
+        objects->hdrOfferName = name;
       } else if (interface == "gamescope_limiter"sv) {
         objects->limiterState = std::make_shared<GamescopeLimiterState>();
         // Cap at our version, binding higher is a fatal protocol error.
@@ -1204,7 +1223,7 @@ namespace GamescopeWSILayer {
       if (!gamescopeInstance)
         return pDispatch.CreateWaylandSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
 
-      GamescopeWaylandObjects waylandObjects = GamescopeWaylandObjects::get(pCreateInfo->display);
+      GamescopeWaylandObjects waylandObjects = GamescopeWaylandObjects::get(pCreateInfo->display, true);
       if (!waylandObjects.valid()) {
         fprintf(stderr, "[Gamescope WSI] Failed to get Wayland objects\n");
         return VK_ERROR_SURFACE_LOST_KHR;
@@ -1221,7 +1240,7 @@ namespace GamescopeWSILayer {
         .surface         = pCreateInfo->surface,
         .isNativeSurface = true,
         .flags           = gamescopeInstance->flags,
-        .hdrOutput       = false, // XXXX FIXME FIXME FIXME //hdrOutput,
+        .hdrOutput       = waylandObjects.hdrOutput,
       });
       if (!gamescopeSurface) {
         pDispatch.DestroySurfaceKHR(instance, surface, pAllocator);
