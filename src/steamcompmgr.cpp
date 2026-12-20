@@ -3135,8 +3135,9 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 	}
 
 	FrameInfo_t::Layer_t *layer = paint_window_commit( lastCommit, w, scaleW, frameInfo, cursor, flags, flOpacityScale, fit );
-	if ( layer && lastCommit->present_estimate.nestedTimedPaint &&
-	     ( lastCommit->present_timing.HasFeedback() || !lastCommit->presentation_feedbacks.empty() ) )
+	if ( layer && ( lastCommit->AwaitingSubmission() ||
+	     ( lastCommit->present_estimate.nestedTimedPaint &&
+	       ( lastCommit->present_timing.HasFeedback() || !lastCommit->presentation_feedbacks.empty() ) ) ) )
 	{
 		layer->timedWindow = w;
 		layer->timedCommit = lastCommit.get();
@@ -3572,6 +3573,31 @@ gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
 
 static void report_window_presentation( steamcompmgr_win_t *w, commit_t *commit, const gamescope::OutputTiming &timing );
 
+static void discard_native_timing( commit_t *commit )
+{
+	wlserver_commit_feedback feedback{
+		.feedbacks = std::exchange( commit->presentation_feedbacks, {} ),
+		.timing = std::exchange( commit->present_timing, {} ),
+	};
+	if ( wlserver_is_command_thread() )
+		feedback.Discard();
+	else
+		wlserver_emit( [feedback = std::move( feedback )]() mutable { feedback.Discard(); } );
+}
+
+// Run after the final focus pass. The first ready commit can itself give a
+// window focus, even if it was absent when the image fence signalled.
+static void discard_hidden_native_timings()
+{
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+	{
+		auto *commit = get_window_last_done_commit_peek( win.get() );
+		if ( commit && commit->AwaitingSubmission() &&
+		     ( !win->xdg().surface.mapped || !gamescope::CanStillPresent( g_VirtualConnectorFocuses, win.get(), commit->missedOutputs ) ) )
+			discard_native_timing( commit );
+	}
+}
+
 static void finish_layer_presentations( global_focus_t *focus, const FrameInfo_t &frame,
 	const FrameInfo_t::LayerPresentation &result, uint64_t latch )
 {
@@ -3589,7 +3615,12 @@ static void finish_layer_presentations( global_focus_t *focus, const FrameInfo_t
 			continue;
 		const auto &layer = frame.layers.get( i );
 		if ( layer.timedCommit )
+		{
+			// After a retry the original prediction can belong to a past refresh.
+			if ( layer.timedCommit->AwaitingSubmission() )
+				layer.timedCommit->present_estimate.time = shown;
 			report_window_presentation( layer.timedWindow, layer.timedCommit, timing );
+		}
 
 		const auto &feedback = layer.childPresentation;
 		if ( !feedback || !feedback->Pending() )
@@ -3603,24 +3634,37 @@ static void finish_layer_presentations( global_focus_t *focus, const FrameInfo_t
 				timing.grid ? timing.cycle : 0, win ? ++win->presentation_sequence : timing.index );
 	}
 
+	// A window may be visible on more than one output. A retry is still
+	// pending, and an omitted or occluded layer only missed this output.
+	auto missed = [&]( steamcompmgr_win_t *win, std::vector<uint64_t> &outputs, auto matches )
+	{
+		if ( !win || focus->LayerFor( win ) == WindowLayer::Absent )
+			return false;
+		for ( int i = 0; i < frame.layers.count(); ++i )
+			if ( ( result.retry & ( 1u << i ) ) && matches( frame.layers.get( i ) ) )
+				return false;
+		if ( !gamescope::Algorithm::Contains( outputs, focus->ulVirtualFocusKey ) )
+			outputs.push_back( focus->ulVirtualFocusKey );
+		return !gamescope::CanStillPresent( g_VirtualConnectorFocuses, win, outputs );
+	};
+
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+	{
+		auto *commit = get_window_last_done_commit_peek( win.get() );
+		if ( commit && commit->AwaitingSubmission() &&
+		     missed( win.get(), commit->missedOutputs, [commit]( const auto &layer ) { return layer.timedCommit == commit; } ) )
+			discard_native_timing( commit );
+	}
+
 	// Only commits known before this paint can have missed it. A newer client
 	// commit may already be waiting in wlserver's import queue.
 	std::erase_if( s_ChildPresentations, [&]( const auto &feedback )
 	{
 		if ( !feedback->Pending() )
 			return true;
-		auto *win = surface_tree_window( feedback->root );
-		if ( !win || focus->LayerFor( win ) == WindowLayer::Absent )
+		if ( !missed( surface_tree_window( feedback->root ), feedback->missedOutputs,
+		              [&]( const auto &layer ) { return layer.childPresentation == feedback; } ) )
 			return false;
-		for ( int i = 0; i < frame.layers.count(); ++i )
-			if ( ( result.retry & ( 1u << i ) ) && frame.layers.get( i ).childPresentation == feedback )
-				return false;
-
-		if ( !gamescope::Algorithm::Contains( feedback->missedOutputs, focus->ulVirtualFocusKey ) )
-			feedback->missedOutputs.push_back( focus->ulVirtualFocusKey );
-		for ( const auto &[key, owner] : g_VirtualConnectorFocuses )
-			if ( owner.LayerFor( win ) != WindowLayer::Absent && !gamescope::Algorithm::Contains( feedback->missedOutputs, key ) )
-				return false;
 		feedback->Discard();
 		return true;
 	} );
@@ -4077,7 +4121,11 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t paint
 	}
 
 	FrameInfo_t::LayerPresentation submittedLayers;
-	if ( !s_ChildPresentations.empty() )
+	if ( !s_ChildPresentations.empty() || std::ranges::any_of( g_steamcompmgr_xdg_wins, [&]( const auto &win )
+	     {
+		     auto *commit = get_window_last_done_commit_peek( win.get() );
+		     return commit && commit->AwaitingSubmission() && pFocus->LayerFor( win.get() ) != WindowLayer::Absent;
+	     } ) )
 		frameInfo.presentation = &submittedLayers;
 	for ( int i = 0; !frameInfo.presentation && i < frameInfo.layers.count(); ++i )
 		if ( frameInfo.layers.get( i ).WantsPresentation() )
@@ -4097,7 +4145,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t paint
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
-	if ( pTornCommit && pTornCommit->present_timing.HasFeedback() )
+	if ( pTornCommit && !pTornCommit->nativeTiming && pTornCommit->present_timing.HasFeedback() )
 	{
 		wlserver_emit_and_wait( [&]
 		{
@@ -9398,8 +9446,12 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 		return gamescope::CommitQueue::SelectionResult::Blocked;
 
 	(*selected)->done = true;
+	(*selected)->nativeTiming = w->type == steamcompmgr_win_type_t::XDG && (*selected)->present_timing.HasFeedback();
 	for ( auto iter = w->commit_queue.begin(); iter != selected + 1; ++iter )
 	{
+		// A cached image can retain an older commit past supersession.
+		if ( iter != selected && (*iter)->AwaitingSubmission() )
+			discard_native_timing( iter->get() );
 		if ( (*iter)->feedback.has_value() )
 			w->engineName = (*iter)->feedback->vk_engine_name;
 	}
@@ -9551,16 +9603,6 @@ static bool has_legacy_mangoapp_reader()
 	return false;
 }
 
-// A ready image can wake the VRR loop between timer ticks. The last timer
-// target can then precede the image, and wp_presentation v1 has no fixed interval.
-static void send_guest_presentation( std::vector<wlserver_presentation_feedback_ref> &feedbacks,
-	const gamescope::OutputTiming &timing, gamescope::PresentEstimate estimate, uint64_t latch, uint64_t refreshCycle, uint64_t sequence )
-{
-	wlserver_presentation_feedback_presented( feedbacks,
-		estimate.GuestTime( timing.grid, timing.fired.ulTargetVBlank, latch ),
-		timing.grid ? refreshCycle : 0, sequence );
-}
-
 static void report_window_presentation( steamcompmgr_win_t *w, commit_t *commit, const gamescope::OutputTiming &timing )
 {
 	// The timing report must reach the client before its present-wait feedback.
@@ -9568,9 +9610,13 @@ static void report_window_presentation( steamcompmgr_win_t *w, commit_t *commit,
 		commit->present_estimate.time, commit->earliest_present_time, commit->earliest_latch_time );
 	if ( !commit->presentation_feedbacks.empty() )
 	{
-		send_guest_presentation( commit->presentation_feedbacks, timing,
-			commit->present_estimate, commit->latch_time,
-			window_refresh_cycle( w, timing ), ++w->presentation_sequence );
+		// A retry can submit on a later refresh than the original latch.
+		// Use the same sampled image time for the paired Wayland event.
+		const auto &estimate = commit->present_estimate;
+		const uint64_t shown = commit->nativeTiming ? estimate.time :
+			estimate.GuestTime( timing.grid, timing.fired.ulTargetVBlank, commit->latch_time );
+		wlserver_presentation_feedback_presented( commit->presentation_feedbacks, shown,
+			timing.grid ? window_refresh_cycle( w, timing ) : 0, ++w->presentation_sequence );
 	}
 }
 
@@ -9602,19 +9648,14 @@ void handle_presented_for_window( steamcompmgr_win_t* w )
 			}
 		}
 
-		report_window_presentation( w, lastCommit, timing );
+		// A frame callback keeps an unpainted client moving. Hold its Vulkan
+		// request and paired present-wait feedback until submission or discard.
+		if ( !lastCommit->AwaitingSubmission() )
+			report_window_presentation( w, lastCommit, timing );
 	}
 
-	if (struct wlr_surface *surface = w->current_surface())
-	{
-		auto info = get_wl_surface_info(surface);
-		if ( info && ( info->last_refresh_cycle != refresh_cycle || info->last_refresh_interval != refresh_interval ) )
-		{
-			info->last_refresh_cycle = refresh_cycle;
-			info->last_refresh_interval = refresh_interval;
-			wlserver_refresh_cycle( surface, refresh_cycle, refresh_interval );
-		}
-	}
+	if ( auto *surface = w->current_surface() )
+		wlserver_refresh_cycle( surface, refresh_cycle, refresh_interval );
 }
 
 void handle_presented_xwayland( xwayland_ctx_t *ctx )
@@ -10228,9 +10269,8 @@ static void discard_unpaintable_child_presentations()
 			auto *win = surface_tree_window( feedback->root );
 			if ( feedback->Pending() && info && info->wlr->mapped && info->childPresentation.lock() == feedback && win )
 			{
-				for ( const auto &[key, focus] : g_VirtualConnectorFocuses )
-					if ( focus.LayerFor( win ) != WindowLayer::Absent )
-						return false;
+				if ( gamescope::CanStillPresent( g_VirtualConnectorFocuses, win, feedback->missedOutputs ) )
+					return false;
 				// A newly mapped window can gain focus when its first acquire
 				// signals. Until then its synchronized children can still be drawn.
 				if ( !win->commit_queue.empty() && !get_window_last_done_commit_peek( win ) )
@@ -11072,6 +11112,12 @@ static void refresh_xdg_windows( std::vector<std::shared_ptr<steamcompmgr_win_t>
 		s_PipewireFocus.focusWindow = nullptr;
 #endif
 	g_steamcompmgr_xdg_focus = {};
+	// A held image can outlive the role and the compositor's window list.
+	// Complete its pending request before losing the last window lookup.
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+		if ( !win->xdg().surface.main_surface )
+			if ( auto *commit = get_window_last_done_commit_peek( win.get() ); commit && commit->AwaitingSubmission() )
+				discard_native_timing( commit );
 	retired.swap( g_steamcompmgr_xdg_wins );
 	g_steamcompmgr_xdg_wins = wlserver.xdg_wins;
 	MakeFocusDirty();
@@ -12360,6 +12406,7 @@ steamcompmgr_main(int argc, char **argv)
 			}
 		}
 
+		discard_hidden_native_timings();
 		discard_unpaintable_child_presentations();
 
 		if ( g_bPendingFocusInfo.exchange( false ) )

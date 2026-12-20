@@ -78,6 +78,10 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable
 	std::vector<wlserver_presentation_feedback_ref> presentation_feedbacks;
 
 	gamescope::PresentTiming present_timing;
+	// Only a sampled layer can complete a native Vulkan timing request.
+	bool nativeTiming = false;
+	std::vector<uint64_t> missedOutputs;
+	bool AwaitingSubmission() const { return nativeTiming && present_timing.HasFeedback(); }
 	uint64_t earliest_latch_time = 0;
 	uint64_t latch_time = 0;
 	gamescope::PresentEstimate present_estimate;

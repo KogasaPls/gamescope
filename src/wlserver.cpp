@@ -310,7 +310,12 @@ static void damage_child_root( struct wlr_surface *surface )
 {
 	auto *root = surface_tree_root( surface );
 	if ( root && root != surface && !g_bShutdownWLServer )
+	{
+		// A surface with a swapchain may have joined a different tree.
+		if ( auto *info = get_wl_surface_info( root ) )
+			info->last_refresh_cycle = 0;
 		queue_child_commit( { wlserver_surface_get_ref( root ) } );
+	}
 }
 
 static void handle_child_map( struct wl_listener *listener, void * )
@@ -1551,9 +1556,9 @@ static void create_gamescope_swapchain( struct wl_client *client, struct wl_reso
 	s_PresentTimingRoutes.emplace( gamescope_swapchain_resource,
 		std::make_shared<gamescope::PresentTimingRoute>( gamescope::PresentTimingRoute{ .resource = gamescope_swapchain_resource, .timing_events = timing_events } ) );
 	wl_surface_info->gamescope_swapchains.emplace_back( gamescope_swapchain_resource );
-	// Resend the cycle on the next vblank so the new resource learns it.
-	wl_surface_info->last_refresh_cycle = 0;
-	wl_surface_info->last_refresh_interval = 0;
+	// Refresh the whole tree even if only a child created a swapchain.
+	if ( auto *root = get_wl_surface_info( surface_tree_root( surface ) ) )
+		root->last_refresh_cycle = 0;
 }
 
 static void gamescope_swapchain_factory_v2_create_swapchain( struct wl_client *client, struct wl_resource *resource, struct wl_resource *surface_resource, uint32_t id )
@@ -2145,14 +2150,20 @@ void wlserver_present_timing_discard( gamescope::PresentTiming &timing )
 
 void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle, uint64_t refresh_interval )
 {
-	wlserver_wl_surface_info *wl_info = get_wl_surface_info( surface );
-	if ( !wl_info )
+	auto *root = get_wl_surface_info( surface );
+	if ( !root || ( root->last_refresh_cycle == refresh_cycle && root->last_refresh_interval == refresh_interval ) )
 		return;
+	root->last_refresh_cycle = refresh_cycle;
+	root->last_refresh_interval = refresh_interval;
 
-	for (auto& swapchain : wl_info->gamescope_swapchains) {
-		gamescope_swapchain_send_refresh_cycle( swapchain, refresh_cycle >> 32, uint32_t(refresh_cycle) );
-		if ( auto route = present_timing_route( swapchain ) )
-			route->SendTimingProperties( refresh_cycle, refresh_interval );
+	// A client can query timing before attaching its first child buffer.
+	// wlroots' paint traversal only visits mapped children. Walk the bound
+	// resources on a mode or tree change instead, including nested popups.
+	for ( const auto &[resource, route] : s_PresentTimingRoutes )
+	{
+		auto *info = static_cast<wlserver_wl_surface_info *>( wl_resource_get_user_data( resource ) );
+		if ( info && surface_tree_root( info->wlr ) == surface )
+			route->Refresh( refresh_cycle, refresh_interval );
 	}
 }
 
