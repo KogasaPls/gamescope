@@ -135,6 +135,7 @@ extern GamescopeUpscaleFilter g_eWantedUpscaler;
 extern int g_nActiveUpscaleSharpness;
 
 extern uint32_t inputCounter;
+void close_virtual_connector_key( gamescope::VirtualConnectorKey_t eKey );
 extern std::atomic<uint64_t> g_lastWinSeq;
 
 void nudge_steamcompmgr( void );

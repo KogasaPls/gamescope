@@ -2790,7 +2790,10 @@ namespace gamescope
 	}
     void CWaylandPlane::LibDecor_Frame_Close( libdecor_frame *pFrame )
     {
-        raise( SIGTERM );
+        if ( VirtualConnectorIsSingleOutput() )
+            raise( SIGTERM );
+        else
+            close_virtual_connector_key( m_pConnector->GetVirtualConnectorKey() );
     }
     void CWaylandPlane::LibDecor_Frame_Commit( libdecor_frame *pFrame )
     {
