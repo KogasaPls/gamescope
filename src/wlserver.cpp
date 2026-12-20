@@ -63,6 +63,7 @@
 #include "wlserver.hpp"
 #include "wlserver_cursor_helpers.hpp"
 #include "child_frame_callback.hpp"
+#include "guest_output.hpp"
 #include "dmabuf_feedback_helpers.hpp"
 #include "hdmi.h"
 #include "main.hpp"
@@ -315,12 +316,25 @@ static void damage_child_root( struct wlr_surface *surface )
 static void handle_child_map( struct wl_listener *listener, void * )
 {
 	wlserver_wl_surface_info *info = wl_container_of( listener, info, map );
+	// Native clients see one output. Track the whole tree, including
+	// popups and subsurfaces, so late wl_output binds also get enter.
+	auto *root = get_wl_surface_info( surface_tree_root( info->wlr ) );
+	if ( !g_bShutdownWLServer && root && root->xdg_surface )
+	{
+		if ( auto *server = wlserver_get_xwayland_server( 0 ) )
+			wlr_surface_send_enter( info->wlr, server->get_output() );
+	}
 	damage_child_root( info->wlr );
 }
 
 static void handle_child_unmap( struct wl_listener *listener, void * )
 {
 	wlserver_wl_surface_info *info = wl_container_of( listener, info, unmap );
+	if ( !g_bShutdownWLServer && !wl_list_empty( &info->wlr->current_outputs ) )
+	{
+		if ( auto *server = wlserver_get_xwayland_server( 0 ) )
+			wlr_surface_send_leave( info->wlr, server->get_output() );
+	}
 	info->childPresentation.reset();
 	// The old parent is still available here, even on role destruction.
 	damage_child_root( info->wlr );
@@ -403,11 +417,17 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	// Mutter and Weston have forward progress on the frame callback in this situation,
 	// so let the commit go through. It will be duplication-eliminated later.
 
-	// wlroots doesn't configure xdg surfaces again before a re-map.
-	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
+	// wlroots resets requests on unmap but keeps the last scheduled size
+	// and states. Rebuild them from this mapping's initial requests.
+	if ( auto *xdg = wlr_xdg_surface_try_from_wlr_surface( wlr_surface ); xdg && xdg->initial_commit )
 	{
-		if ( xdg_surface->initial_commit )
-			wlr_xdg_surface_schedule_configure( xdg_surface );
+		if ( xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL && xdg->toplevel )
+		{
+			xdg->toplevel->scheduled.activated = false;
+			gamescope::xdg::ConfigureToplevel( xdg->toplevel, wlserver_get_layer_space() );
+		}
+		else
+			wlr_xdg_surface_schedule_configure( xdg );
 	}
 
 	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
@@ -2651,40 +2671,18 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	return xdg_surface_info;
 }
 
-static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
-{
-	const bool bMaximized = toplevel->requested.maximized;
-	const bool bFullscreen = toplevel->requested.fullscreen;
-	const bool bFill = ( bMaximized || bFullscreen ) && g_nNestedWidth > 0 && g_nNestedHeight > 0;
-	const int nWidth = bFill ? g_nNestedWidth : 0;
-	const int nHeight = bFill ? g_nNestedHeight : 0;
-
-	if ( !toplevel->base->initialized )
-	{
-		toplevel->scheduled.maximized = bMaximized;
-		toplevel->scheduled.fullscreen = bFullscreen;
-		toplevel->scheduled.width = nWidth;
-		toplevel->scheduled.height = nHeight;
-		return;
-	}
-
-	wlr_xdg_toplevel_set_maximized( toplevel, bMaximized );
-	wlr_xdg_toplevel_set_fullscreen( toplevel, bFullscreen );
-	wlr_xdg_toplevel_set_size( toplevel, nWidth, nHeight );
-}
-
 static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
 {
 	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_maximize );
 	if ( info->xdg_surface && info->xdg_surface->toplevel )
-		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
+		gamescope::xdg::ConfigureToplevel( info->xdg_surface->toplevel, wlserver_get_layer_space() );
 }
 
 static void xdg_toplevel_request_fullscreen( struct wl_listener *listener, void *data )
 {
 	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_fullscreen );
 	if ( info->xdg_surface && info->xdg_surface->toplevel )
-		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
+		gamescope::xdg::ConfigureToplevel( info->xdg_surface->toplevel, wlserver_get_layer_space() );
 }
 
 void xdg_toplevel_new(struct wl_listener *listener, void *data)
@@ -5123,6 +5121,7 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 
 	struct wlr_output *output = server->get_output();
 	struct wlr_output_state *output_state = server->get_output_state();
+	const bool resize = output->width != w || output->height != h;
 	wlr_output_state_set_custom_mode(output_state, w, h, nRefreshmHz );
 	if (!wlr_output_commit_state(output, output_state))
 	{
@@ -5132,14 +5131,17 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 
 	wl_log.infof("Updating mode for xwayland server #%zu: %dx%d@%d", idx, w, h, gamescope::ConvertmHzToHz( nRefreshmHz ) );
 
-	if ( idx != 0 )
+	if ( idx != 0 || !resize )
 		return;
 
-	// A fixed-size layer surface has no reason to commit after a resize.
+	// Fixed-size layers and fullscreen clients can both be waiting for us.
 	for ( const auto &pWindow : wlserver.xdg_wins )
 	{
-		if ( pWindow->xdg().surface.layer_surface )
-			wlserver_place_layer_surface( &pWindow->xdg().surface );
+		auto &surface = pWindow->xdg().surface;
+		if ( surface.layer_surface )
+			wlserver_place_layer_surface( &surface );
+		else if ( surface.bToplevelListeners )
+			gamescope::xdg::ConfigureToplevel( surface.xdg_surface->toplevel, wlserver_get_layer_space(), true );
 	}
 }
 
