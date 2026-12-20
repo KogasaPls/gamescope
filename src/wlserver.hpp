@@ -249,6 +249,7 @@ struct wlserver_t {
 	// Only the command thread touches these lists. The compositor checks
 	// the flags before asking for a consistent snapshot of the surface tree.
 	std::atomic<bool> xdg_dirty = false;
+	std::atomic<bool> xdg_metadata_dirty = false;
 	std::atomic<bool> surface_commits_pending = false;
 	std::vector<std::shared_ptr<steamcompmgr_win_t>> xdg_wins;
 	std::vector<ResListEntry_t> xdg_commit_queue;

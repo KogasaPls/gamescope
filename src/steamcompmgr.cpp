@@ -180,7 +180,7 @@ extern float g_flInternalDisplayBrightnessNits;
 extern float g_flHDRItmSdrNits;
 extern float g_flHDRItmTargetNits;
 
-uint64_t g_lastWinSeq = 0;
+std::atomic<uint64_t> g_lastWinSeq = 0;
 
 static std::shared_ptr<gamescope::BackendBlob> s_scRGB709To2020Matrix;
 
@@ -4776,18 +4776,18 @@ win_is_disabled( steamcompmgr_win_t *w )
 static bool
 is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 {
-	if ( win_has_game_id( a ) != win_has_game_id( b ) )
-		return win_has_game_id( a );
+	const auto priority = []( steamcompmgr_win_t *w )
+	{
+		return gamescope::xdg::ApplicationPriority( *w, steamMode, win_is_useless( w ) );
+	};
+	if ( const auto pa = priority( a ), pb = priority( b ); pa != pb )
+		return pa > pb;
 
 	// We allow using an override redirect window in some cases, but if we have
 	// a choice between two windows we always prefer the non-override redirect
 	// one.
 	if ( win_is_override_redirect( a ) != win_is_override_redirect( b ) )
 		return !win_is_override_redirect( a );
-
-	// If the window is 1x1 then prefer anything else we have.
-	if ( win_is_useless( a ) != win_is_useless( b ) )
-		return !win_is_useless( a );
 
 	if ( win_is_click_through( a ) != win_is_click_through( b ) )
 		return !win_is_click_through( a );
@@ -4812,10 +4812,8 @@ is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 		a->is_dialog != b->is_dialog )
 		return !a->is_dialog;
 
-	if (a->type != steamcompmgr_win_type_t::XWAYLAND)
-	{
-		return true;
-	}
+	if ( auto prefer = gamescope::xdg::Prefer( a->NativeFocus(), b->NativeFocus() ) )
+		return *prefer;
 
 	// Attempt to tie-break dropdowns by transient-for.
 	if ( win_maybe_a_dropdown( a ) && win_maybe_a_dropdown( b ) &&
@@ -5088,6 +5086,9 @@ found:;
 			localGameFocused = focus->appID != 0;
 		}
 	}
+
+	if ( focus && focus->NativeFocus() && !win_treat_as_per_window( focus, eStrategy ) )
+		focus = gamescope::xdg::FollowDialogs( focus, vecPossibleFocusWindows );
 
 	auto resolveTransientOverrides = [&](bool maybe)
 	{
@@ -5803,13 +5804,8 @@ steamcompmgr_xdg_get_possible_focus_windows()
 	std::vector< steamcompmgr_win_t* > windows;
 	for ( auto &win : g_steamcompmgr_xdg_wins )
 	{
-		// Always skip system tray icons and overlays
-		if ( win->isSysTrayIcon || win->isOverlay || win->isExternalOverlay )
-		{
-			continue;
-		}
-
-		windows.emplace_back( win.get() );
+		if ( gamescope::xdg::Focusable( *win ) )
+			windows.emplace_back( win.get() );
 	}
 	return windows;
 }
@@ -5846,7 +5842,7 @@ steamcompmgr_xdg_determine_and_apply_focus( const std::vector< steamcompmgr_win_
 
 	for ( auto &window : g_steamcompmgr_xdg_wins )
 	{
-		if (window->isOverlay)
+		if (window->isOverlay && window->IsMapped())
 			g_steamcompmgr_xdg_focus.overlayWindow = window.get();
 
 		if (window->isExternalOverlay && window->xdg().surface.mapped)
@@ -5976,7 +5972,11 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		std::vector< steamcompmgr_win_t* > vecLocalPossibleFocusWindows = steamcompmgr_xdg_get_possible_focus_windows();
 		if ( g_steamcompmgr_xdg_focus.IsDirty() )
+		{
+			std::stable_sort( vecLocalPossibleFocusWindows.begin(), vecLocalPossibleFocusWindows.end(), is_focus_priority_greater );
 			steamcompmgr_xdg_determine_and_apply_focus( vecLocalPossibleFocusWindows );
+			g_steamcompmgr_xdg_focus.ulCurrentFocusSerial = ulFocusSerial;
+		}
 	}
 
 	// Determine local context focuses
@@ -11066,27 +11066,69 @@ static void refresh_xdg_windows( std::vector<std::shared_ptr<steamcompmgr_win_t>
 	MakeFocusDirty();
 }
 
+// Called while steamcompmgr waits for the Wayland thread. Title changes
+// alone must not clear keyboard focus, pointer locks or the current frame.
+static void snapshot_xdg_metadata( std::vector<steamcompmgr_win_t *> &renamed )
+{
+	assert( wlserver_is_command_thread() );
+	for ( const auto &win : g_steamcompmgr_xdg_wins )
+	{
+		auto &xdg = win->xdg();
+		auto *toplevel = xdg.surface.xdg_surface ? xdg.surface.xdg_surface->toplevel : nullptr;
+		if ( !toplevel )
+			continue;
+
+		xdg.focus.mapOrder = xdg.surface.mapOrder;
+		uint64_t parent = 0;
+		if ( toplevel->parent )
+		{
+			auto *info = get_wl_surface_info( toplevel->parent->base->surface );
+			if ( info && info->xdg_surface && info->xdg_surface->win )
+				parent = info->xdg_surface->win->seq;
+		}
+		if ( std::exchange( xdg.focus.parent, parent ) != parent )
+			MakeFocusDirty();
+
+		const char *appId = toplevel->app_id ? toplevel->app_id : "";
+		const char *title = toplevel->title && *toplevel->title ? toplevel->title : appId;
+		if ( win->title ? *win->title != title : *title != '\0' )
+		{
+			win->title = *title ? std::make_shared<std::string>( title ) : nullptr;
+			renamed.push_back( win.get() );
+		}
+	}
+}
+
 static void steamcompmgr_check_xdg()
 {
 	static uint64_t nextChildTarget = 0;
-	if ( wlserver.surface_commits_pending || wlserver.xdg_dirty ||
+	if ( wlserver.surface_commits_pending || wlserver.xdg_dirty || wlserver.xdg_metadata_dirty ||
 	     ( nextChildTarget && get_time_in_nanos() >= nextChildTarget ) )
 	{
 		std::vector<NonToplevelCommit_t> children;
 		std::vector<ResListEntry_t> toplevels;
 		std::vector<std::shared_ptr<steamcompmgr_win_t>> retired;
+		std::vector<steamcompmgr_win_t *> renamed;
 		wlserver_emit_and_wait( [&]
 		{
 			// A child can wake us while wlroots is applying its parent.
 			// Observe the windows, root relationships and both queues together.
 			nextChildTarget = admit_timed_children( get_time_in_nanos() );
-			if ( wlserver.xdg_dirty.exchange( false ) )
+			const bool windowsChanged = wlserver.xdg_dirty.exchange( false );
+			if ( windowsChanged )
 				refresh_xdg_windows( retired );
+			if ( wlserver.xdg_metadata_dirty.exchange( false ) || windowsChanged )
+				snapshot_xdg_metadata( renamed );
 			children.swap( wlserver.non_toplevel_commit_queue );
 			toplevels.swap( wlserver.xdg_commit_queue );
 			wlserver.surface_commits_pending = false;
 			collect_child_commits( children );
 		} );
+
+		for ( auto *win : renamed )
+			for ( auto &[key, focus] : g_VirtualConnectorFocuses )
+				if ( focus.focusWindow == win && focus.GetNestedHints() )
+					focus.GetNestedHints()->SetTitle( win->title );
 
 		// The compositor releases the last frame references of closed windows.
 		retired.clear();

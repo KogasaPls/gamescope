@@ -891,9 +891,11 @@ static void xdg_toplevel_remove_listeners( wlserver_xdg_surface_info *info )
 	if ( !info->bToplevelListeners )
 		return;
 
+	wl_list_remove( &info->set_title.link );
+	wl_list_remove( &info->set_app_id.link );
+	wl_list_remove( &info->set_parent.link );
 	wl_list_remove( &info->request_maximize.link );
 	wl_list_remove( &info->request_fullscreen.link );
-	wl_list_remove( &info->toplevel_destroy.link );
 	info->bToplevelListeners = false;
 }
 
@@ -2501,8 +2503,41 @@ static void xdg_surface_map(struct wl_listener *listener, void *data) {
 	struct wlserver_xdg_surface_info* info =
 		wl_container_of(listener, info, map);
 
+	static uint64_t mapOrder = 0;
+	info->mapOrder = ++mapOrder;
 	info->mapped = true;
 	mark_xdg_windows_dirty();
+}
+
+static void wlserver_clear_keyboard_focus()
+{
+	if ( wlserver.wlr.seat && wlserver.wlr.seat->keyboard_state.focused_surface )
+		wlr_seat_keyboard_notify_clear_focus( wlserver.wlr.seat );
+	wlserver.kb_focus_surface = nullptr;
+	wlserver_constrain_cursor( nullptr, false );
+}
+
+// A NULL buffer unmaps a role without destroying its wl_surface. Release
+// focus now, while the seat can still send leave and release events.
+static void wlserver_unfocus_window( wlr_surface *surface )
+{
+	if ( !surface )
+		return;
+
+	auto *seat = wlserver.wlr.seat;
+	if ( wlserver.kb_focus_surface == surface )
+		wlserver_clear_keyboard_focus();
+	if ( wlserver.pending_mouse_focus.pSurface == surface )
+		wlserver.pending_mouse_focus.bPending = false;
+	if ( wlserver.mouse_focus_surface == surface )
+		wlserver.mouse_focus_surface = nullptr;
+	if ( seat && surface_tree_root( seat->pointer_state.focused_surface ) == surface )
+	{
+		wlserver_release_held_pointer_buttons();
+		wlr_seat_pointer_notify_clear_focus( seat );
+	}
+	wlserver_drag_anchor_forget( surface );
+	wlserver_apply_pending_mousefocus();
 }
 
 static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
@@ -2512,10 +2547,8 @@ static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
 	info->mapped = false;
 	mark_xdg_windows_dirty();
 
-	// The focus pass skips unmapped overlays and won't release their input.
 	struct wlr_surface *pSurface = info->main_surface;
-	if ( pSurface && pSurface == wlserver.kb_focus_surface )
-		wlserver_release_layer_keyboard_focus();
+	wlserver_unfocus_window( pSurface );
 	if ( pSurface && pSurface == wlserver.clicked_overlay )
 		wlserver.clicked_overlay = nullptr;
 	if ( pSurface && std::erase( wlserver.pointer_overlays, pSurface ) )
@@ -2526,25 +2559,9 @@ static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
 	struct wlserver_xdg_surface_info* info =
 		wl_container_of(listener, info, destroy);
 
-	wlserver_wl_surface_info *wlserver_surface = nullptr;
-
-	if (info->main_surface) {
-		if (wlserver.kb_focus_surface == info->main_surface)
-			wlserver.kb_focus_surface = nullptr;
-		if (wlserver.mouse_focus_surface == info->main_surface)
-		{
-			wlserver_release_held_pointer_buttons();
-			if (wlserver.drag_anchor.surface)
-				wlserver_drag_anchor_release();
-			wlserver.mouse_focus_surface = nullptr;
-		}
-		if (wlserver.pending_mouse_focus.pSurface == info->main_surface)
-			wlserver.pending_mouse_focus.bPending = false;
-		wlserver_apply_pending_mousefocus();
-		wlserver_drag_anchor_forget( info->main_surface );
-		wlserver_surface = get_wl_surface_info(info->main_surface);
-	}
-
+	auto *surface = info->main_surface.load();
+	wlserver_unfocus_window( surface );
+	auto *wlserver_surface = get_wl_surface_info( surface );
 	wlserver_xdg_surface_info_finish( info );
 
 	if (wlserver_surface)
@@ -2568,9 +2585,8 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	window->type = steamcompmgr_win_type_t::XDG;
 	if ( client )
 	{
-		pid_t nPid = 0;
-		wl_client_get_credentials( client, &nPid, nullptr, nullptr );
-		window->appID = gamescope::Process::GetAppIdFromPid( nPid );
+		wl_client_get_credentials( client, &window->pid, nullptr, nullptr );
+		window->appID = gamescope::Process::GetAppIdFromPid( window->pid );
 	}
 	window->_window_types.emplace<steamcompmgr_xdg_win_t>();
 
@@ -2629,13 +2645,6 @@ static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
 	wlr_xdg_toplevel_set_size( toplevel, nWidth, nHeight );
 }
 
-static void xdg_toplevel_destroy( struct wl_listener *listener, void *data )
-{
-	wlserver_xdg_surface_info *info = wl_container_of( listener, info, toplevel_destroy );
-
-	xdg_toplevel_remove_listeners( info );
-}
-
 static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
 {
 	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_maximize );
@@ -2660,16 +2669,27 @@ void xdg_toplevel_new(struct wl_listener *listener, void *data)
 		return;
 
 	surface_info->destroy.notify = waylandy_surface_destroy;
-	wl_signal_add(&xdg_surface->events.destroy, &surface_info->destroy);
+	// The same xdg_surface can acquire another toplevel after role destruction.
+	wl_signal_add( &toplevel->events.destroy, &surface_info->destroy );
 
 	surface_info->xdg_surface = xdg_surface;
+
+	auto changed = []( wl_listener *, void * )
+	{
+		if ( !wlserver.xdg_metadata_dirty.exchange( true ) && !g_bShutdownWLServer )
+			nudge_steamcompmgr();
+	};
+	surface_info->set_title.notify = changed;
+	surface_info->set_app_id.notify = changed;
+	surface_info->set_parent.notify = changed;
+	wl_signal_add( &toplevel->events.set_title, &surface_info->set_title );
+	wl_signal_add( &toplevel->events.set_app_id, &surface_info->set_app_id );
+	wl_signal_add( &toplevel->events.set_parent, &surface_info->set_parent );
 
 	surface_info->request_maximize.notify = xdg_toplevel_request_maximize;
 	wl_signal_add(&toplevel->events.request_maximize, &surface_info->request_maximize);
 	surface_info->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
 	wl_signal_add(&toplevel->events.request_fullscreen, &surface_info->request_fullscreen);
-	surface_info->toplevel_destroy.notify = xdg_toplevel_destroy;
-	wl_signal_add(&toplevel->events.destroy, &surface_info->toplevel_destroy);
 	surface_info->bToplevelListeners = true;
 }
 
@@ -3556,12 +3576,16 @@ void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 {
 	assert( wlserver_is_command_thread() );
 
+	// A queued focus change can outlive the mapping that selected it.
+	if ( auto *info = get_wl_surface_info( surface ); info && info->xdg_surface && !info->xdg_surface->mapped )
+		return;
+
 	if (wlserver.kb_focus_surface != surface) {
 		if ( wlserver.kb_focus_surface ) {
 			auto wl_surf = get_wl_surface_info( wlserver.kb_focus_surface );
 			if ( wl_surf && wl_surf->xdg_surface ) {
 				auto old_xdg = wlr_xdg_surface_try_from_wlr_surface( wlserver.kb_focus_surface );
-				if ( old_xdg && old_xdg->toplevel )
+				if ( old_xdg && old_xdg->initialized && old_xdg->toplevel )
 					wlr_xdg_toplevel_set_activated( old_xdg->toplevel, false );
 			}
 		}
@@ -3570,10 +3594,16 @@ void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
 			auto wl_surf = get_wl_surface_info( surface );
 			if ( wl_surf && wl_surf->xdg_surface ) {
 				auto new_xdg = wlr_xdg_surface_try_from_wlr_surface( surface );
-				if ( new_xdg && new_xdg->toplevel )
+				if ( new_xdg && new_xdg->initialized && new_xdg->toplevel )
 					wlr_xdg_toplevel_set_activated( new_xdg->toplevel, true );
 			}
 		}
+	}
+
+	if ( !surface )
+	{
+		wlserver_clear_keyboard_focus();
+		return;
 	}
 
 	// Select the group keyboard, exactly as wlserver_key() does. The stub
@@ -3607,9 +3637,7 @@ void wlserver_release_layer_keyboard_focus()
 	if ( !wlserver.kb_focus_surface || !wlr_layer_surface_v1_try_from_wlr_surface( wlserver.kb_focus_surface ) )
 		return;
 
-	wlr_seat_keyboard_notify_clear_focus( wlserver.wlr.seat );
-	wlserver.kb_focus_surface = nullptr;
-	wlserver_constrain_cursor( nullptr );
+	wlserver_clear_keyboard_focus();
 }
 
 bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press )
@@ -4200,6 +4228,9 @@ static void wlserver_update_pointer_focus( struct wlr_surface *surface, double s
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_command_thread() );
+
+	if ( auto *info = get_wl_surface_info( wlrsurface ); info && info->xdg_surface && !info->xdg_surface->mapped )
+		return;
 
 	// An implicit grab: a client that saw a press must see the release, and
 	// wlroots forgets held buttons when pointer focus changes surface
