@@ -13,6 +13,20 @@ namespace gamescope
 		// Compositor-owned, including its synchronous child timing commands.
 		PresentTimingAnchor source_anchor;
 		const bool timing_events = false;
+		uint64_t lastCycle = 0;
+		uint64_t lastInterval = 0;
+
+		void Refresh( uint64_t cycle, uint64_t interval )
+		{
+			// Binding another swapchain invalidates the surface cache, but
+			// existing resources already know their current properties.
+			if ( !resource || ( lastCycle == cycle && lastInterval == interval ) )
+				return;
+			lastCycle = cycle;
+			lastInterval = interval;
+			gamescope_swapchain_send_refresh_cycle( resource, cycle >> 32, uint32_t( cycle ) );
+			SendTimingProperties( cycle, interval );
+		}
 
 		bool SendPresentTiming( uint64_t serial, uint64_t queueEnd, uint64_t dequeued, uint64_t pixelOut ) const
 		{

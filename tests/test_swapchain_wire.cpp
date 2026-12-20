@@ -143,3 +143,32 @@ TEST_CASE("Retained timing routes stop sending after resource destruction", "[sw
   client.Dispatch();
   REQUIRE(client.events.serials.empty());
 }
+
+TEST_CASE("Refresh properties follow each swapchain across mode changes", "[swapchain_wire]") {
+  WireClient client(3, false, true);
+  auto refresh = [&](uint64_t cycle) {
+    client.peer.Run([&] {
+      for (auto &[resource, route] : client.peer.routes)
+        route->Refresh(cycle, cycle);
+    });
+    client.Dispatch();
+  };
+  refresh(16'666'667);
+  REQUIRE(client.events.duration == 16'666'667);
+  refresh(11'111'111);
+  refresh(11'111'111);
+  CHECK(client.events.refresh == 2);
+  CHECK(client.events.duration == 11'111'111);
+  CHECK(client.events.interval == 11'111'111);
+
+  Events other;
+  auto *replacement = gamescope_swapchain_factory_v2_create_swapchain_with_timing(client.factory, client.surface);
+  REQUIRE(replacement);
+  gamescope_swapchain_add_listener(replacement, &listener, &other);
+  client.peer.Sync();
+  refresh(11'111'111);
+  CHECK(client.events.refresh == 2);
+  CHECK(other.refresh == 1);
+  CHECK(other.duration == 11'111'111);
+  gamescope_swapchain_destroy(replacement);
+}

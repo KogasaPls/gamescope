@@ -26,6 +26,7 @@ struct Focus
 	std::vector<Window *> overrideUnderlayWindows;
 	std::vector<Window *> decorationWindows;
 	std::vector<Window *> extraExternalOverlayWindows;
+	WindowLayer LayerFor( const Window *win ) const { return WindowLayerFor( *this, win, false ); }
 };
 
 struct Windows
@@ -115,4 +116,18 @@ TEST_CASE( "The streaming video is a base layer only under a streaming client fo
 	CHECK( WindowLayerFor( windows.Focused( nullptr ), &windows.other, true ) == WindowLayer::Absent );
 	windows.game.isSteamStreamingClient = true;
 	CHECK( WindowLayerFor( windows.Focused( &windows.game ), &windows.other, true ) == WindowLayer::Base );
+}
+
+TEST_CASE( "An unsubmitted frame stays pending only while an output can still sample it", "[window_layer]" )
+{
+	Windows windows;
+	std::vector<std::pair<uint64_t, Focus>> outputs{
+		{ 7, windows.Focused( &windows.game ) }, { 8, windows.Focused( &windows.game ) }
+	};
+	CHECK_FALSE( gamescope::CanStillPresent( outputs, &windows.other, {} ) );
+	CHECK( gamescope::CanStillPresent( outputs, &windows.game, {} ) );
+	CHECK( gamescope::CanStillPresent( outputs, &windows.game, { 7 } ) );
+	CHECK_FALSE( gamescope::CanStillPresent( outputs, &windows.game, { 7, 8 } ) );
+	outputs.pop_back();
+	CHECK_FALSE( gamescope::CanStillPresent( outputs, &windows.game, { 7 } ) );
 }

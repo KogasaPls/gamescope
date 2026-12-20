@@ -617,6 +617,10 @@ namespace GamescopeWSILayer {
 
     bool valid() const { return compositor && gamescopeSwapchainFactory; }
 
+    bool supportsTiming() const {
+      return gamescopeSwapchainFactory && gamescope_swapchain_factory_v2_get_version(gamescopeSwapchainFactory.get()) >= 2;
+    }
+
     static const wl_registry_listener s_registryListener;
   };
 
@@ -835,6 +839,12 @@ namespace GamescopeWSILayer {
     std::unique_ptr<std::mutex> presentTimingMutex = std::make_unique<std::mutex>();
     std::vector<VkPastPresentationTimingGOOGLE> pastPresentTimings;
     uint64_t refreshCycle = 16'666'666;
+
+    void recordLegacyTiming(VkPastPresentationTimingGOOGLE timing) {
+      if (pastPresentTimings.size() >= MaxPastPresentationTimes)
+        pastPresentTimings.erase(pastPresentTimings.begin());
+      pastPresentTimings.push_back(timing);
+    }
   };
   static vkroots::ObjectMap<VkSwapchainKHR, GamescopeSwapchainData> gamescopeSwapchains;
   static constexpr gamescope_swapchain_listener s_swapchainListener = {
@@ -852,16 +862,13 @@ namespace GamescopeWSILayer {
             uint32_t present_margin_lo) {
       GamescopeSwapchainData *swapchain = reinterpret_cast<GamescopeSwapchainData*>(data);
       std::unique_lock lock(*swapchain->presentTimingMutex);
-      swapchain->pastPresentTimings.emplace_back(VkPastPresentationTimingGOOGLE {
+      swapchain->recordLegacyTiming(VkPastPresentationTimingGOOGLE {
         .presentID           = present_id,
         .desiredPresentTime  = (uint64_t(desired_present_time_hi) << 32) | desired_present_time_lo,
         .actualPresentTime   = (uint64_t(actual_present_time_hi) << 32) | actual_present_time_lo,
         .earliestPresentTime = (uint64_t(earliest_present_time_hi) << 32) | earliest_present_time_lo,
         .presentMargin       = (uint64_t(present_margin_hi) << 32) | present_margin_lo
       });
-      // Remove the first element if we are already at the max size.
-      if (swapchain->pastPresentTimings.size() >= MaxPastPresentationTimes)
-        swapchain->pastPresentTimings.erase(swapchain->pastPresentTimings.begin());
     },
 
     .refresh_cycle = [](
@@ -891,15 +898,17 @@ namespace GamescopeWSILayer {
                          uint32_t pixelOutHi, uint32_t pixelOutLo) {
       auto *swapchain = static_cast<GamescopeSwapchainData *>(data);
       std::lock_guard lock(*swapchain->presentTimingMutex);
-      swapchain->timingQueue.complete((uint64_t(serialHi) << 32) | serialLo,
+      auto legacy = swapchain->timingQueue.complete((uint64_t(serialHi) << 32) | serialLo,
         (uint64_t(queueEndHi) << 32) | queueEndLo, (uint64_t(dequeuedHi) << 32) | dequeuedLo,
         (uint64_t(pixelOutHi) << 32) | pixelOutLo);
+      if (legacy)
+        swapchain->recordLegacyTiming(*legacy);
     },
     .timing_properties = [](void *data, gamescope_swapchain *, uint32_t durationHi, uint32_t durationLo,
                             uint32_t intervalHi, uint32_t intervalLo) {
       auto *swapchain = static_cast<GamescopeSwapchainData *>(data);
       std::lock_guard lock(*swapchain->presentTimingMutex);
-      if (swapchain->isBypassingXWayland && !swapchain->isWayland)
+      if (swapchain->isBypassingXWayland)
         swapchain->timingQueue.setTimingProperties((uint64_t(durationHi) << 32) | durationLo,
                                                   (uint64_t(intervalHi) << 32) | intervalLo);
     },
@@ -1361,12 +1370,15 @@ namespace GamescopeWSILayer {
       }
       pSurfaceCapabilities->surfaceCapabilities.minImageCount = getMinImageCount();
       if (auto *timing = vkroots::FindInChainMutable<VkPresentTimingSurfaceCapabilitiesEXT>(pSurfaceCapabilities)) {
-        // Only bypassing swapchains reach the compositor's timing path.
-        const bool supported = !gamescopeSurface->isWayland() && gamescopeSurface->canBypassXWayland() &&
-          presentTimingSupported(pDispatch, physicalDevice);
+        // A Wayland app supplies its own display, which may differ from the
+        // instance connection. Check the factory bound on this surface.
+        const bool native = gamescopeSurface->isWayland();
+        const bool direct = native ? gamescopeSurface->waylandObjects.supportsTiming() &&
+          !wl_display_get_error(gamescopeSurface->display) : gamescopeSurface->canBypassXWayland();
+        const bool supported = direct && presentTimingSupported(pDispatch, physicalDevice);
         timing->presentTimingSupported = supported;
-        timing->presentAtAbsoluteTimeSupported = supported;
-        timing->presentAtRelativeTimeSupported = supported;
+        timing->presentAtAbsoluteTimeSupported = supported && !native;
+        timing->presentAtRelativeTimeSupported = supported && !native;
         timing->presentStageQueries = supported ?
           VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT | VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT |
           VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT : 0;
@@ -1800,7 +1812,7 @@ namespace GamescopeWSILayer {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(factory), eventQueue);
-      gamescope_swapchain *gamescopeSwapchainObject = gamescope_swapchain_factory_v2_get_version(factory) >= 2
+      gamescope_swapchain *gamescopeSwapchainObject = gamescopeSurface->waylandObjects.supportsTiming()
         ? gamescope_swapchain_factory_v2_create_swapchain_with_timing(factory, gamescopeSurface->surface)
         : gamescope_swapchain_factory_v2_create_swapchain(factory, gamescopeSurface->surface);
       wl_proxy_wrapper_destroy(factory);
@@ -1811,7 +1823,7 @@ namespace GamescopeWSILayer {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       const auto version = gamescope_swapchain_get_version(gamescopeSwapchainObject);
-      // Only the Xwayland bypass commits the buffer and timing on the same connection.
+      // Source timing requires the Xwayland bypass.
       const bool sourceTimingEnabled = sourceTiming && version >= 3 && canBypass &&
         !gamescopeSurface->isWayland() && !wl_display_get_error(gamescopeSurface->display);
 
@@ -2129,14 +2141,18 @@ namespace GamescopeWSILayer {
           fprintf(stderr, "[Gamescope WSI] QueuePresentKHR: presentID: %u - desiredPresentTime: %lu - now: %lu\n",
             google->presentID, google->desiredPresentTime, getTimeMonotonic());
 #endif
-        const bool bypass = swapchain->isBypassingXWayland && !swapchain->isWayland;
         std::lock_guard lock(*swapchain->presentTimingMutex);
         uint64_t serial = 0;
-        if (timing && timing->presentStageQueries)
-          serial = timingSerials[i] = *swapchain->timingQueue.reserve(presentId(i), timing->targetTime, timing->presentStageQueries);
+        if (timing && timing->presentStageQueries) {
+          const auto legacy = google && gamescope_swapchain_get_version(swapchain->object) == 2
+            ? std::optional{*google} : std::nullopt;
+          serial = timingSerials[i] = *swapchain->timingQueue.reserve(
+            presentId(i), timing->targetTime, timing->presentStageQueries, legacy);
+        }
 
         // A query alone (e.g. from a HUD) owns its feedback slot, never the scanout target.
-        uint64_t target = insert ? insert->targetTime : timing ? timing->targetTime : 0;
+        const uint64_t scheduledTarget = timing && !swapchain->isWayland ? timing->targetTime : 0;
+        uint64_t target = insert ? insert->targetTime : scheduledTarget;
         const uint32_t timingFlags = insert ? insert->flags : timing ? timing->flags : 0;
         uint32_t flags = target ? timingFlags & (GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_RELATIVE |
                                                  GAMESCOPE_SWAPCHAIN_PRESENT_TIMING_FLAGS_NEAREST_REFRESH_CYCLE) : 0;
@@ -2145,7 +2161,9 @@ namespace GamescopeWSILayer {
         else if (google && !target)
           target = google->desiredPresentTime;
 
-        if (bypass && (insert || serial || (timing && timing->targetTime))) {
+        // vkQueuePresentKHR commits the application's wl_surface on this
+        // display. A feedback-only request must precede that same commit.
+        if (swapchain->isBypassingXWayland && (insert || serial || scheduledTarget)) {
           if (!serial)
             serial = swapchain->timingQueue.nextSerial();
           timingArmed[i] = true;
