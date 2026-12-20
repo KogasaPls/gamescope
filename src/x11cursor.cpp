@@ -30,24 +30,17 @@ namespace gamescope
 			return nullptr;
 		defer( XFree( image ) );
 
-		// image->pixels is `unsigned long*` :/
-		// Thanks X11.
-		std::vector<uint32_t> cursorData = std::vector<uint32_t>( image->width * image->height );
-		for (uint32_t y = 0; y < image->height; y++)
-		{
-			for (uint32_t x = 0; x < image->width; x++)
-			{
-				cursorData[y * image->width + x] = static_cast<uint32_t>( image->pixels[image->height * y + x] );
-			}
-		}
+		// XFixes supplies a flat array of unsigned long pixels, including
+		// when the fallback cursor is not square.
+		std::vector<uint32_t> cursorData( image->pixels, image->pixels + size_t( image->width ) * image->height );
 
 		return std::make_shared<INestedHints::CursorInfo>(INestedHints::CursorInfo
 		{
 			.pPixels   = std::move( cursorData ),
 			.uWidth    = image->width,
 			.uHeight   = image->height,
-			.uXHotspot = image->xhot,
-			.uYHotspot = image->yhot,
+			.nXHotspot = image->xhot,
+			.nYHotspot = image->yhot,
 		});
 	}
 }

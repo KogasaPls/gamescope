@@ -35,6 +35,7 @@
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_pointer.h>
@@ -2379,8 +2380,14 @@ bool wlserver_is_command_thread(void)
 	return wlserver.wayland_display->IsCommandThread();
 }
 
+static wl_protocol_logger *s_PointerEnterListener;
+static std::optional<uint32_t> s_PointerEnterSerial;
+
 static void wlserver_destroy_display()
 {
+	if ( s_PointerEnterListener )
+		wl_protocol_logger_destroy( std::exchange( s_PointerEnterListener, nullptr ) );
+	s_PointerEnterSerial.reset();
 	wlserver.wayland_display->Destroy();
 	pixman_region32_fini( &wlserver.confine );
 	wlserver.display = nullptr;
@@ -3165,9 +3172,19 @@ static void wlserver_update_client_cursor_active()
 		hasCursorRepaint = true;
 }
 
+static void wlserver_publish_client_cursor( ClientCursorImage_t image )
+{
+	{
+		std::scoped_lock lock( s_ClientCursorImageMutex );
+		s_ClientCursor.image = std::move( image );
+	}
+	++s_ClientCursor.ulSerial;
+	wlserver_update_client_cursor_active();
+	nudge_steamcompmgr();
+}
+
 static void wlserver_read_client_cursor()
 {
-	static uint64_t s_ulSerial = 0;
 	ClientCursorImage_t image;
 
 	if ( struct wlr_surface *pSurface = s_ClientCursor.pSurface )
@@ -3196,12 +3213,7 @@ static void wlserver_read_client_cursor()
 
 	image.nHotspotX = s_ClientCursor.nHotspotX;
 	image.nHotspotY = s_ClientCursor.nHotspotY;
-	{
-		std::scoped_lock lock( s_ClientCursorImageMutex );
-		s_ClientCursor.image = std::move( image );
-	}
-	s_ClientCursor.ulSerial = ++s_ulSerial;
-	wlserver_update_client_cursor_active();
+	wlserver_publish_client_cursor( std::move( image ) );
 }
 
 static void wlserver_set_client_cursor_surface( struct wlr_surface *pSurface )
@@ -3231,18 +3243,16 @@ static void wlserver_set_client_cursor_surface( struct wlr_surface *pSurface )
 	}
 }
 
-static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, void *pData )
+static bool wlserver_claim_client_cursor( wlr_seat_client *seatClient, uint32_t serial )
 {
-	auto *pEvent = (struct wlr_seat_pointer_request_set_cursor_event *) pData;
-	if ( pEvent->seat_client != wlserver.wlr.seat->pointer_state.focused_client )
-		return;
+	if ( !gamescope::guest_cursor::CanSetCursor( seatClient, wlserver.wlr.seat->pointer_state.focused_client,
+	                                            serial, s_PointerEnterSerial ) )
+		return false;
 
-	struct wl_client *pClient = pEvent->seat_client->client;
+	auto *pClient = seatClient->client;
 	for ( auto &pServer : wlserver.wlr.xwayland_servers )
-	{
 		if ( pServer && pServer->get_client() == pClient )
-			return;
-	}
+			return false;
 
 	if ( s_ClientCursor.pClient != pClient )
 	{
@@ -3258,12 +3268,48 @@ static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, v
 		};
 		wl_client_add_destroy_listener( pClient, &s_ClientCursor.clientDestroy );
 	}
+	return true;
+}
+
+static void wlserver_show_client_cursor()
+{
+	wlserver.ulLastMovedCursorTime = get_time_in_nanos();
+	wlserver.bCursorHidden = false;
+}
+
+static void wlserver_handle_request_set_cursor( struct wl_listener *, void *pData )
+{
+	auto *pEvent = static_cast<wlr_seat_pointer_request_set_cursor_event *>( pData );
+	if ( !wlserver_claim_client_cursor( pEvent->seat_client, pEvent->serial ) )
+		return;
+	if ( pEvent->surface )
+		wlserver_show_client_cursor();
 	s_ClientCursor.nHotspotX = pEvent->hotspot_x;
 	s_ClientCursor.nHotspotY = pEvent->hotspot_y;
 	wlserver_set_client_cursor_surface( pEvent->surface );
 	wlserver_read_client_cursor();
 }
 static struct wl_listener s_RequestSetCursorListener;
+static struct wl_listener s_RequestSetShapeListener;
+static struct wl_listener s_CursorFocusListener;
+
+static void wlserver_handle_request_set_shape( wl_listener *, void *data )
+{
+	auto &event = *static_cast<wlr_cursor_shape_manager_v1_request_set_shape_event *>( data );
+	if ( event.device_type != WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER ||
+	     !wlserver_claim_client_cursor( event.seat_client, event.serial ) )
+		return;
+
+	// Loading is lazy. The theme is shared by all pointers on this seat.
+	static const auto theme = gamescope::guest_cursor::LoadTheme( getenv( "XCURSOR_THEME" ), getenv( "XCURSOR_SIZE" ) );
+	auto image = gamescope::guest_cursor::Shape( theme, wlr_cursor_shape_v1_name( event.shape ) );
+	if ( image.pixels.empty() )
+		return;
+
+	wlserver_set_client_cursor_surface( nullptr );
+	wlserver_show_client_cursor();
+	wlserver_publish_client_cursor( std::move( image ) );
+}
 
 uint64_t wlserver_client_cursor_serial()
 {
@@ -3501,6 +3547,20 @@ static bool wlserver_create( void ) {
 		return false;
 	}
 
+	auto *shapes = wlr_cursor_shape_manager_v1_create( wlserver.display, 2 );
+	if ( !shapes )
+		return false;
+	s_RequestSetShapeListener.notify = wlserver_handle_request_set_shape;
+	wl_signal_add( &shapes->events.request_set_shape, &s_RequestSetShapeListener );
+	s_PointerEnterListener = wl_display_add_protocol_logger( wlserver.display, gamescope::guest_cursor::TrackEnter, &s_PointerEnterSerial );
+	if ( !s_PointerEnterListener )
+		return false;
+	s_CursorFocusListener.notify = []( wl_listener *, void * )
+	{
+		wlserver_update_client_cursor_active();
+	};
+	wl_signal_add( &wlserver.wlr.seat->pointer_state.events.focus_change, &s_CursorFocusListener );
+
 	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
 	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
 	s_RequestSetCursorListener.notify = wlserver_handle_request_set_cursor;
@@ -3633,6 +3693,8 @@ void wlserver_run(void)
 		wl_list_remove( &s_RequestSetSelectionListener.link );
 		if ( s_pClipboardRead )
 			wlserver_clipboard_read_finish( s_pClipboardRead, false );
+		wl_list_remove( &s_CursorFocusListener.link );
+		wl_list_remove( &s_RequestSetShapeListener.link );
 		wl_list_remove( &s_RequestSetCursorListener.link );
 		wlserver_set_client_cursor_surface( nullptr );
 		if ( s_ClientCursor.pClient )
@@ -4304,7 +4366,6 @@ static void wlserver_update_pointer_focus( struct wlr_surface *surface, double s
 		return;
 
 	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
-	wlserver_update_client_cursor_active();
 
 	// The old constraint's hint is in the previous surface's coordinates.
 	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
