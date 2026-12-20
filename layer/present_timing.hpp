@@ -32,7 +32,8 @@ namespace GamescopeWSILayer {
       return m_entries.size() < m_capacity;
     }
 
-    std::optional<uint64_t> reserve(uint64_t presentId, uint64_t targetTime, VkPresentStageFlagsEXT stageQueries) {
+    std::optional<uint64_t> reserve(uint64_t presentId, uint64_t targetTime, VkPresentStageFlagsEXT stageQueries,
+                                    std::optional<VkPresentTimeGOOGLE> legacy = {}) {
       if (!hasSlot())
         return std::nullopt;
 
@@ -42,6 +43,7 @@ namespace GamescopeWSILayer {
         .presentId = presentId,
         .targetTime = targetTime,
         .stageQueries = stageQueries,
+        .legacy = legacy,
       });
       return serial;
     }
@@ -50,13 +52,21 @@ namespace GamescopeWSILayer {
       std::erase_if(m_entries, [serial](const Entry &entry) { return entry.serial == serial; });
     }
 
-    void complete(uint64_t serial, uint64_t queueEnd, uint64_t requestDequeued, uint64_t pixelOut) {
+    std::optional<VkPastPresentationTimingGOOGLE> complete(uint64_t serial, uint64_t queueEnd,
+                                                          uint64_t requestDequeued, uint64_t pixelOut) {
       auto entry = std::ranges::find(m_entries, serial, &Entry::serial);
       if (entry == m_entries.end() || entry->complete)
-        return;
+        return {};
 
       entry->times = { queueEnd, requestDequeued, pixelOut, 0 };
       entry->complete = true;
+      if (!entry->legacy || !pixelOut)
+        return {};
+
+      // A version 2 peer can only send one reply. The first-pixel time
+      // is the earliest known presentation, with no known spare margin.
+      return VkPastPresentationTimingGOOGLE{
+        entry->legacy->presentID, entry->legacy->desiredPresentTime, pixelOut, pixelOut, 0};
     }
 
     void setTimingProperties(uint64_t refreshDuration, uint64_t refreshInterval) {
@@ -160,6 +170,7 @@ namespace GamescopeWSILayer {
       uint64_t presentId = 0;
       uint64_t targetTime = 0;
       VkPresentStageFlagsEXT stageQueries = 0;
+      std::optional<VkPresentTimeGOOGLE> legacy;
       std::array<uint64_t, Stages.size()> times = {};
       bool complete = false;
     };

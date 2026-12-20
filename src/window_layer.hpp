@@ -2,9 +2,23 @@
 
 #include "Utils/Algorithm.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace gamescope
 {
 enum class WindowLayer { Absent, Base, Overlay, ExternalOverlay };
+
+// A skipped output cannot decide the fate of a layer shared with another
+// connector. A busy connector has not missed its opportunity yet.
+template <typename Outputs, typename Window>
+bool CanStillPresent( const Outputs &outputs, Window *win, const std::vector<uint64_t> &missed )
+{
+	for ( const auto &[key, owner] : outputs )
+		if ( owner.LayerFor( win ) != WindowLayer::Absent && !Algorithm::Contains( missed, key ) )
+			return true;
+	return false;
+}
 
 // The layer of a focus's frame that shows w. paint_all paints the override,
 // underlay and decoration windows only above a focus window. Without one it

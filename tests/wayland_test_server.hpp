@@ -1,6 +1,7 @@
 #pragma once
 
 #include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 #include <wayland-client.h>
 #include <algorithm>
 #include <functional>
@@ -37,6 +38,9 @@ struct WaylandTestServer {
   std::vector<wl_resource *> swapchains;
   std::unordered_map<wl_resource *, std::shared_ptr<gamescope::PresentTimingRoute>> routes;
   std::vector<TimingRequest> timingRequests;
+  // Single-surface commit trace, kept on the server thread.
+  uint64_t pendingSerial = 0;
+  std::vector<uint64_t> committedSerials;
   unsigned factories = 0;
   unsigned surfaces = 0;
 
@@ -61,8 +65,12 @@ struct WaylandTestServer {
             [](wl_client *client, wl_resource *compositor, uint32_t id) {
               auto *self = static_cast<WaylandTestServer *>(wl_resource_get_user_data(compositor));
               auto *surface = wl_resource_create(client, &wl_surface_interface, 1, id);
-              static const struct { void (*destroy)(wl_client *, wl_resource *); } surfaceImplementation = {
-                [](wl_client *, wl_resource *surface) { wl_resource_destroy(surface); },
+              static const struct wl_surface_interface surfaceImplementation = {
+                .destroy = [](wl_client *, wl_resource *surface) { wl_resource_destroy(surface); },
+                .commit = [](wl_client *, wl_resource *surface) {
+                  auto *peer = static_cast<WaylandTestServer *>(wl_resource_get_user_data(surface));
+                  peer->committedSerials.push_back(std::exchange(peer->pendingSerial, 0));
+                },
               };
               ++self->surfaces;
               wl_resource_set_implementation(surface, &surfaceImplementation, self, [](wl_resource *surface) {
@@ -136,7 +144,9 @@ struct WaylandTestServer {
       .set_present_time = [](wl_client *, wl_resource *, uint32_t, uint32_t, uint32_t) {},
       .set_present_timing = [](wl_client *, wl_resource *resource, uint32_t serialHi, uint32_t serialLo,
                                uint32_t targetHi, uint32_t targetLo, uint32_t flags) {
-        static_cast<WaylandTestServer *>(wl_resource_get_user_data(resource))->timingRequests.push_back({
+        auto *self = static_cast<WaylandTestServer *>(wl_resource_get_user_data(resource));
+        self->pendingSerial = (uint64_t(serialHi) << 32) | serialLo;
+        self->timingRequests.push_back({
           (uint64_t(serialHi) << 32) | serialLo, (uint64_t(targetHi) << 32) | targetLo, flags});
       },
       .add_present_time_feedback = [](wl_client *, wl_resource *resource, uint32_t presentId, uint32_t hi, uint32_t lo) {
