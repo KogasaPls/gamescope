@@ -107,12 +107,15 @@ namespace gamescope
                 {
                     libinput_event_pointer *pPointerEvent = libinput_event_get_pointer_event( pEvent );
 
-                    double flDx = libinput_event_pointer_get_dx( pPointerEvent );
-                    double flDy = libinput_event_pointer_get_dy( pPointerEvent );
+                    RelativeMotion motion{
+                        libinput_event_pointer_get_time_usec( pPointerEvent ),
+                        libinput_event_pointer_get_dx( pPointerEvent ), libinput_event_pointer_get_dy( pPointerEvent ),
+                        libinput_event_pointer_get_dx_unaccelerated( pPointerEvent ), libinput_event_pointer_get_dy_unaccelerated( pPointerEvent ),
+                    };
 
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver_emit( [flDx, flDy, uTime = ++s_uSequence] { wlserver_mousemotion( flDx, flDy, uTime ); } );
+                    wlserver_emit( [motion, uTime = ++s_uSequence] { wlserver_mousemotion( motion.dx, motion.dy, uTime, motion ); } );
                 }
                 break;
 
