@@ -19,6 +19,7 @@
 
 #include "Timeline.h"
 #include "Utils/LayerCoverage.h"
+#include "guest_viewport.hpp"
 #include "gamescope_shared.h"
 #include "backend.h"
 
@@ -393,8 +394,12 @@ struct FrameInfo_t
 			return DRMFormatHasAlpha( tex->drmFormat() );
 		}
 
+		gamescope::GuestViewport viewport;
+		uint32_t logicalWidth() const { return viewport.Active() ? viewport.destWidth : tex->width(); }
+		uint32_t logicalHeight() const { return viewport.Active() ? viewport.destHeight : tex->height(); }
+
 		bool isScreenSize() const {
-			return close_enough(scale.x, 1.0f) &&
+			return !viewport.Active() && close_enough(scale.x, 1.0f) &&
 			       close_enough(scale.y, 1.0f) &&
 				float_is_integer(offset.x) &&
 				float_is_integer(offset.y);
@@ -412,15 +417,17 @@ struct FrameInfo_t
 		gamescope::app_viewport::Rect OutputRect() const
 		{
 			return { int32_t( -offset.x ), int32_t( -offset.y ),
-				uint32_t( ceil( tex->width() / double( scale.x ) ) ),
-				uint32_t( ceil( tex->height() / double( scale.y ) ) ) };
+				uint32_t( ceil( logicalWidth() / double( scale.x ) ) ),
+				uint32_t( ceil( logicalHeight() / double( scale.y ) ) ) };
 		}
 
 		// Reciprocal-scale error can leave the size one pixel short.
-		uint32_t integerWidth() const { return uint32_t( std::lround( tex->width() / double( scale.x ) ) ); }
-		uint32_t integerHeight() const { return uint32_t( std::lround( tex->height() / double( scale.y ) ) ); }
+		uint32_t integerWidth() const { return uint32_t( std::lround( logicalWidth() / double( scale.x ) ) ); }
+		uint32_t integerHeight() const { return uint32_t( std::lround( logicalHeight() / double( scale.y ) ) ); }
 		vec2_t offsetPixelCenter() const
 		{
+			if ( viewport.Active() )
+				return { offset.x + 0.5f, offset.y + 0.5f };
 			float x = offset.x + 0.5f / scale.x;
 			float y = offset.y + 0.5f / scale.y;
 			return { x, y };
@@ -489,6 +496,14 @@ struct FrameInfo_t
 				mask |= 1u << i;
 		}
 		return mask;
+	}
+
+	bool HasGuestViewport() const
+	{
+		for ( int i = 0; i < layers.count(); ++i )
+			if ( layers.get( i ).viewport.Active() )
+				return true;
+		return false;
 	}
 
 	uint32_t borderMask() const {

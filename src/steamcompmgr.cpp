@@ -84,6 +84,7 @@
 #include "main.hpp"
 #include "empty_exit_helpers.hpp"
 #include "wlserver.hpp"
+#include "guest_surface.hpp"
 #include "rendervulkan.hpp"
 #include "steamcompmgr.hpp"
 #include "hdr_client_offer.hpp"
@@ -2586,16 +2587,9 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
-	// Compositing scales a native window by its buffer size.
-	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
-	{
-		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
-		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
-		winX = winX * nBufferWidth / sourceWidth;
-		winY = winY * nBufferHeight / sourceHeight;
-		sourceWidth = nBufferWidth;
-		sourceHeight = nBufferHeight;
-	}
+	// Both pointer positions and native window geometry are in surface units.
+	if ( sourceWidth <= 0 || sourceHeight <= 0 )
+		return;
 
 	if ( fit )
 	{
@@ -2704,6 +2698,7 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 	layer->filter = base.filter;
 	if ( layer->tex == commit->vulkanTex )
 	{
+		layer->viewport = commit->viewport;
 		if ( base.uOutputWidth == currentOutputWidth && base.uOutputHeight == currentOutputHeight )
 		{
 			layer->scale.x = base.windowScale[0];
@@ -2716,11 +2711,11 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 			// The output changed size since this transform was cached, so refit
 			// the texture to it rather than replaying the stale mapping.
 			float flScaleX = 1.0f, flScaleY = 1.0f;
-			calc_scale_factor( base.eUpscaleScaler, flScaleX, flScaleY, layer->tex->width(), layer->tex->height() );
+			calc_scale_factor( base.eUpscaleScaler, flScaleX, flScaleY, layer->logicalWidth(), layer->logicalHeight() );
 			layer->scale.x = 1.0f / flScaleX;
 			layer->scale.y = 1.0f / flScaleY;
-			layer->offset.x = -( ( (int)currentOutputWidth - (int)layer->tex->width() * flScaleX ) / 2.0f );
-			layer->offset.y = -( ( (int)currentOutputHeight - (int)layer->tex->height() * flScaleY ) / 2.0f );
+			layer->offset.x = -( ( (int)currentOutputWidth - (int)layer->logicalWidth() * flScaleX ) / 2.0f );
+			layer->offset.y = -( ( (int)currentOutputHeight - (int)layer->logicalHeight() * flScaleY ) / 2.0f );
 		}
 		frameInfo->focusedWindowScale = { layer->scale.x, layer->scale.y };
 		frameInfo->focusedWindowOffset = { layer->offset.x, layer->offset.y };
@@ -2834,7 +2829,12 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 		// Typically XWayland would do a blit here to avoid that, but when we
 		// are using the bypass layer, we don't get that, so we need to handle
 		// this case explicitly.
-		if (w == scaleW) {
+		if ( w == scaleW && lastCommit->viewport.Active() )
+		{
+			sourceWidth = baseWidth = lastCommit->viewport.destWidth;
+			sourceHeight = baseHeight = lastCommit->viewport.destHeight;
+		}
+		else if (w == scaleW) {
 			sourceWidth = tex->width();
 			sourceHeight = tex->height();
 
@@ -2965,7 +2965,8 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 
 	layer->tex = pTex;
 	layer->surface = wlserver_surface_get_ref( surface );
-	layer->filter = parentLayer->filter;
+	layer->viewport = gamescope::SurfaceViewport( surface );
+	layer->filter = layer->viewport.Active() ? GamescopeUpscaleFilter::LINEAR : parentLayer->filter;
 
 	auto *pInfo = get_wl_surface_info( surface );
 	const auto *feedback = pInfo ? pInfo->childSwapchain.get() : nullptr;
@@ -3064,6 +3065,10 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	layer->filter = ( flags & PaintWindowFlag::NoFilter ) ? GamescopeUpscaleFilter::LINEAR : frameInfo->eUpscaleFilter;
 
 	layer->tex = lastCommit->GetTexture( layer->filter, frameInfo->eUpscaleScaler, layer->colorspace );
+	layer->viewport = lastCommit->viewport;
+	// Whole-image upscale passes cannot crop a guest buffer.
+	if ( layer->viewport.Active() )
+		layer->filter = GamescopeUpscaleFilter::LINEAR;
 	layer->producerRelease = lastCommit->producerRelease;
 	layer->contentsReady = lastCommit->done && lastCommit->waitsForAllPlanes;
 
@@ -3859,7 +3864,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, uint64_t paint
 					// Just draw focused window as normal, be it Steam or the game
 					paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::DrawBorders, 1.0f, fit);
 
-					bool needsScaling = frameInfo.layers.get( 0 ).scale.x < 0.999f && frameInfo.layers.get( 0 ).scale.y < 0.999f;
+					bool needsScaling = !frameInfo.layers.get( 0 ).viewport.Active() &&
+						frameInfo.layers.get( 0 ).scale.x < 0.999f && frameInfo.layers.get( 0 ).scale.y < 0.999f;
 					GamescopeUpscaleFilter eLayer0Filter = ResolveUpscaleFilter( frameInfo.eUpscaleFilter, frameInfo.layers.get( 0 ).colorspace, frameInfo.layers.get( 0 ).isYcbcr() );
 					frameInfo.useFSRLayer0 = eLayer0Filter == GamescopeUpscaleFilter::FSR && needsScaling;
 					frameInfo.useNISLayer0 = eLayer0Filter == GamescopeUpscaleFilter::NIS && needsScaling;
@@ -9936,11 +9942,19 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		return;
 	}
 
+	// A native client can resize or clear a viewport without attaching
+	// another buffer. Compare with the newest state, even on A/B/A changes.
 	bool already_exists = false;
-	for ( const auto& existing_commit : w->commit_queue )
+	if ( w->type == steamcompmgr_win_type_t::XDG )
 	{
-		if (existing_commit->buf == buf)
-			already_exists = true;
+		already_exists = !w->commit_queue.empty() && w->commit_queue.back()->buf == buf &&
+			w->commit_queue.back()->viewport == reslistentry.viewport;
+	}
+	else
+	{
+		for ( const auto &existing_commit : w->commit_queue )
+			if ( existing_commit->buf == buf )
+				already_exists = true;
 	}
 
 	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() && !reslistentry.present_timing.HasFeedback() )
@@ -9972,6 +9986,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		return;
 	}
 
+	newCommit->viewport = reslistentry.viewport;
 	newCommit->bOverrideContent = reslistentry.surf == w->override_surface();
 	newCommit->pAcquirePoint = reslistentry.pAcquirePoint;
 	if ( newCommit->bOverrideContent )
@@ -10025,7 +10040,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 			uMangoMsgType = pMangoFocus->externalOverlayWindow->uMangoappMsgType;
 	}
 
-	bool bValidPreemptiveScale = newCommit->pAcquirePoint && pUpscaleFocus && cv_upscale_preemptive;
+	bool bValidPreemptiveScale = !newCommit->viewport.Active() && newCommit->pAcquirePoint && pUpscaleFocus && cv_upscale_preemptive;
 	bool bPreemptiveUpscale = bValidPreemptiveScale && newCommit->ShouldPreemptivelyUpscale( pUpscaleFocus->eUpscaleFilter, pUpscaleFocus->eUpscaleScaler );
 
 	bool bKnownReady = false;

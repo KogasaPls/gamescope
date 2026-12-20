@@ -4046,6 +4046,7 @@ struct BlitPushData_t
     float u_itmTargetNits; // unset
 
 	uint32_t u_rotation;
+	gamescope::GuestViewport viewport[k_nMaxLayers]{};
 
 	explicit BlitPushData_t(const struct FrameInfo_t *frameInfo, uint32_t rotation = 0)
 	{
@@ -4055,6 +4056,7 @@ struct BlitPushData_t
 
 		for (int i = 0; i < frameInfo->layers.count(); i++) {
 			const FrameInfo_t::Layer_t *layer = &frameInfo->layers.get( i );
+			viewport[i] = layer->viewport;
 			scale[i] = layer->scale;
 			offset[i] = layer->offsetPixelCenter();
 			opacity[i] = layer->opacity;
@@ -4114,6 +4116,9 @@ struct BlitPushData_t
 		u_itmTargetNits = g_flHDRItmTargetNits;
 	}
 };
+
+// Keep the scalar uniform arrays aligned with blit_push_data.h and RCAS.
+static_assert( offsetof( BlitPushData_t, viewport ) == k_nMaxLayers * 68 + 40 );
 
 struct CaptureConvertBlitData_t
 {
@@ -4212,6 +4217,7 @@ struct RcasPushData_t
     float u_itmTargetNits; // unset
 
 	uint32_t u_rotation;
+	gamescope::GuestViewport viewport[k_nMaxLayers - 1]{};
 
 	RcasPushData_t(const struct FrameInfo_t *frameInfo, float sharpness, uint32_t rotation = 0)
 	{
@@ -4262,11 +4268,14 @@ struct RcasPushData_t
 
 		for (int i = 1; i < frameInfo->layers.count(); i++)
 		{
+			viewport[i - 1] = frameInfo->layers.get( i ).viewport;
 			u_scale[i - 1] = frameInfo->layers.get( i ).scale;
 			u_offset[i - 1] = frameInfo->layers.get( i ).offsetPixelCenter();
 		}
 	}
 };
+
+static_assert( offsetof( RcasPushData_t, viewport ) == offsetof( BlitPushData_t, viewport ) - sizeof( vec2_t ) );
 
 struct NisPushData_t
 {
