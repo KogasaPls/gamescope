@@ -998,6 +998,8 @@ namespace gamescope
             }
         }
         
+        bool ReportsVRSceneApp() const override { return true; }
+
         bool SupportsVROverlayForwarding() override
         {
             return true;

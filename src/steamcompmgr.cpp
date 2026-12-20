@@ -1020,6 +1020,7 @@ void close_virtual_connector_key(gamescope::VirtualConnectorKey_t eKey)
 {
 	std::unique_lock lock{ s_KeysToCloseMutex };
 	s_KeysToClose.push_back( eKey );
+	nudge_steamcompmgr();
 }
 
 struct ignore {
@@ -1617,7 +1618,9 @@ vr_session_poll_thread( VRSessionPollState_t *pState )
 static void
 steamcompmgr_update_vr_session_state()
 {
-	if ( GetBackend()->UsesVirtualConnectors() )
+	// OpenVR supplies the scene app ID directly. A nested compositor
+	// can also use virtual connectors without knowing the VR session.
+	if ( GetBackend()->ReportsVRSceneApp() )
 		return;
 
 	if ( !s_pVRSessionPollState )
@@ -1628,18 +1631,21 @@ steamcompmgr_update_vr_session_state()
 
 	static std::vector<pid_t> vecWantPids;
 	vecWantPids.clear();
+	auto addWindow = []( steamcompmgr_win_t *w )
+	{
+		if ( w->pid <= 0 || window_is_limiter_exempt( w ) )
+			return;
+
+		if ( std::find( vecWantPids.begin(), vecWantPids.end(), w->pid ) == vecWantPids.end() )
+			vecWantPids.push_back( w->pid );
+	};
 	gamescope_xwayland_server_t *server = NULL;
 	for ( size_t i = 0; ( server = wlserver_get_xwayland_server( i ) ); i++ )
-	{
 		for ( steamcompmgr_win_t *w = server->ctx->list; w; w = w->xwayland().next )
-		{
-			if ( w->pid <= 0 || window_is_limiter_exempt( w ) )
-				continue;
-
-			if ( std::find( vecWantPids.begin(), vecWantPids.end(), w->pid ) == vecWantPids.end() )
-				vecWantPids.push_back( w->pid );
-		}
-	}
+			addWindow( w );
+	for ( const auto &w : g_steamcompmgr_xdg_wins )
+		if ( gamescope::xdg::Focusable( *w ) )
+			addWindow( w.get() );
 
 	std::scoped_lock lock{ s_pVRSessionPollState->mutex };
 	s_pVRSessionPollState->bEnabled = cv_limiter_vr_exempt;
@@ -1680,7 +1686,9 @@ steamcompmgr_user_has_any_game_open()
 			return true;
 	}
 
-	return false;
+	return std::ranges::any_of( g_steamcompmgr_xdg_wins, []( const auto &win ) {
+		return gamescope::xdg::Focusable( *win ) && steamcompmgr_window_should_limit_fps( win.get() );
+	} );
 }
 
 bool steamcompmgr_window_should_refresh_switch( steamcompmgr_win_t *w )
@@ -5984,15 +5992,12 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 	for ( steamcompmgr_win_t *focusable_window : vecPossibleFocusWindows )
 	{
-		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
-			continue;
-
 		// Exclude windows that are useless (1x1), click-through, skip taskbar + pager or override redirect windows
 		// from the reported focusable windows to Steam.
 		if ( win_is_useless( focusable_window ) ||
 			win_is_click_through( focusable_window ) ||
 			win_skip_and_not_fullscreen( focusable_window ) ||
-			focusable_window->xwayland().a.override_redirect )
+			( !focusable_window->NativeFocus() && focusable_window->xwayland().a.override_redirect ) )
 			continue;
 
 		unsigned int unAppID = focusable_window->appID;
@@ -6011,6 +6016,10 @@ determine_and_apply_focus( global_focus_t *pFocus )
 				focusable_appids.push_back( unAppID );
 			}
 		}
+
+		// Steam can select a native app by ID. Only X11 windows have an XID.
+		if ( focusable_window->NativeFocus() )
+			continue;
 
 		// list of [window, appid, pid] triplets
 		focusable_windows.push_back( focusable_window->xwayland().id );
@@ -11981,7 +11990,18 @@ steamcompmgr_main(int argc, char **argv)
 						}
 						else
 						{
-							xwm_log.errorf( "Closing Wayland windows not supported yet." );
+							// Resolve on the command thread in case the client has
+							// closed or remapped since the focus snapshot.
+							wlserver_emit( [seq = pWindow->seq, order = pWindow->xdg().focus.mapOrder]
+							{
+								for ( const auto &win : wlserver.xdg_wins )
+								{
+									auto &surface = win->xdg().surface;
+									if ( win->seq == seq && surface.mapOrder == order && win->IsMapped() &&
+									     surface.xdg_surface && surface.xdg_surface->toplevel )
+										wlr_xdg_toplevel_send_close( surface.xdg_surface->toplevel );
+								}
+							} );
 						}
 					}
 
