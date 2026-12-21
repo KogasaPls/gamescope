@@ -1345,7 +1345,6 @@ namespace gamescope
         wp_image_description_v1 *m_pAwaitedImageDescription = nullptr;
         ImageDescriptionStatus m_eAwaitedImageDescriptionStatus = ImageDescriptionStatus::Pending;
         zwp_pointer_constraints_v1 *m_pPointerConstraints = nullptr;
-        zwp_relative_pointer_manager_v1 *m_pRelativePointerManager = nullptr;
         wp_fractional_scale_manager_v1 *m_pFractionalScaleManager = nullptr;
         wp_tearing_control_manager_v1 *m_pTearingControlManager = nullptr;
         wp_content_type_manager_v1 *m_pContentTypeManager = nullptr;
@@ -1393,7 +1392,6 @@ namespace gamescope
 		std::atomic<bool> m_bPointerLocked = { false };
         std::atomic<wl_surface *> m_pLockedSurface = { nullptr };
         wl_surface *m_pRequestedRelativeSurface = nullptr;
-        zwp_relative_pointer_v1 *m_pRelativePointer = nullptr;
         wl_surface *m_pRequestedConfineSurface = nullptr;
         zwp_confined_pointer_v1 *m_pConfinedPointer = nullptr;
         wl_surface *m_pConfinedSurface = nullptr;
@@ -3175,7 +3173,7 @@ namespace gamescope
         wl_registry_add_listener( m_pRegistry, &s_RegistryListener, this );
         wl_display_roundtrip( m_pDisplay );
 
-        if ( !m_pCompositor || !m_pSubcompositor || !m_pXdgWmBase || !m_pLinuxDmabuf || !m_pViewporter || !m_pPresentation || !m_pRelativePointerManager || !m_pPointerConstraints || !m_pShm )
+        if ( !m_pCompositor || !m_pSubcompositor || !m_pXdgWmBase || !m_pLinuxDmabuf || !m_pViewporter || !m_pPresentation || !m_pPointerConstraints || !m_pShm )
         {
             xdg_log.errorf( "Couldn't create Wayland objects." );
             return false;
@@ -3792,24 +3790,14 @@ namespace gamescope
     void CWaylandBackend::DestroyRelativeMouseMode()
     {
         std::lock_guard lock{ m_mutLockedPointer };
-        const bool bHadRelativeMode = m_pLockedPointer || m_pRelativePointer;
-        if ( !bHadRelativeMode )
+        if ( !m_pLockedPointer )
             return;
 
-        if ( m_pLockedPointer )
-        {
-            zwp_locked_pointer_v1_destroy( m_pLockedPointer );
-            m_pLockedPointer = nullptr;
-        }
+        zwp_locked_pointer_v1_destroy( m_pLockedPointer );
+        m_pLockedPointer = nullptr;
 
         if ( m_bPointerLocked.exchange( false ) )
             OnPointerLockChanged();
-
-        if ( m_pRelativePointer )
-        {
-            zwp_relative_pointer_v1_destroy( m_pRelativePointer );
-            m_pRelativePointer = nullptr;
-        }
 
         m_pLockedSurface = nullptr;
     }
@@ -3831,8 +3819,6 @@ namespace gamescope
 				auto pConstraints = m_InputThread.QueueLaunder( m_pPointerConstraints );
 				m_pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( pConstraints.get(), m_pRequestedRelativeSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
 				zwp_locked_pointer_v1_add_listener( m_pLockedPointer, &s_LockedPointerListener, this );
-
-				m_pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, m_pPointer );
 
 				m_pLockedSurface = m_pRequestedRelativeSurface;
 			}
@@ -3966,7 +3952,9 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, wl_seat_interface.name ) && uVersion >= 8u )
         {
-            m_pSeat = (wl_seat *)wl_registry_bind( pRegistry, uName, &wl_seat_interface, 8u );
+            // The backend watches focus only. The input thread binds v8 for
+            // motion and scrolling. Avoid a second wl_pointer.frame per event.
+            m_pSeat = (wl_seat *)wl_registry_bind( pRegistry, uName, &wl_seat_interface, WL_POINTER_FRAME_SINCE_VERSION - 1 );
             wl_seat_add_listener( m_pSeat, &s_SeatListener, this );
         }
         else if ( !strcmp( pInterface, wp_linux_drm_syncobj_manager_v1_interface.name ) )
@@ -4000,10 +3988,6 @@ namespace gamescope
         else if ( !strcmp( pInterface, zwp_pointer_constraints_v1_interface.name ) )
         {
             m_pPointerConstraints = (zwp_pointer_constraints_v1 *)wl_registry_bind( pRegistry, uName, &zwp_pointer_constraints_v1_interface, 1u );
-        }
-        else if ( !strcmp( pInterface, zwp_relative_pointer_manager_v1_interface.name ) )
-        {
-            m_pRelativePointerManager = (zwp_relative_pointer_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_relative_pointer_manager_v1_interface, 1u );
         }
         else if ( !strcmp( pInterface, wp_fractional_scale_manager_v1_interface.name ) )
         {
@@ -4613,8 +4597,13 @@ namespace gamescope
                 return;
             }
 
-            // Reading also queues releases and presentation feedback for steamcompmgr.
-            nudge_steamcompmgr();
+            // A socket read can also queue releases and presentation feedback
+            // for the default queue. Leave its dispatch to steamcompmgr.
+            wl_display *pDisplay = m_pBackend->GetDisplay();
+            if ( wl_display_prepare_read( pDisplay ) == 0 )
+                wl_display_cancel_read( pDisplay );
+            else
+                nudge_steamcompmgr();
         }
     }
 
