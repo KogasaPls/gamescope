@@ -74,6 +74,7 @@
 #include "refresh_rate.h"
 #include "InputEmulation.h"
 #include "commit.h"
+#include "xwayland_cursor_hint.hpp"
 #include "Timeline.h"
 #include "Utils/Process.h"
 #include "Utils/PresentTiming.h"
@@ -868,9 +869,29 @@ static void handle_client_commit( wl_listener *listener, void * )
 	nudge_steamcompmgr();
 }
 
+// A locked Xwayland pointer can commit a position hint after every
+// relative motion. wlroots has applied it by this point. Keep the normal
+// commit path for any surface, synchronization or presentation work.
+static bool is_xwayland_pointer_hint( const wlserver_wl_surface_info *info )
+{
+	auto *surface = info->wlr;
+	return info->x11_surface && gamescope::IsCursorHintOnly( *surface, wlserver.GetCursorConstraint() ) &&
+		!wlserver_constraint_is_adopted() && info->x11_surface->main_surface == surface &&
+		!info->x11_surface->override_surface && wlr_surface_get_texture( surface ) &&
+		!info->appliedSync && !info->pLastAcquirePoint && info->lastReleasePoint.expired() &&
+		!info->oCurrentPresentMode && !info->swapchain_feedback && info->gamescope_swapchains.empty() &&
+		info->feedbackByCommit.empty();
+}
+
 static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, commit );
+	if ( !g_bShutdownWLServer && is_xwayland_pointer_hint( surf ) )
+	{
+		wlserver_update_cursor_constraint();
+		return;
+	}
+
 	xwayland_surface_commit(surf->wlr);
 }
 
